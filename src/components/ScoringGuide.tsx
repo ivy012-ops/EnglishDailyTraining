@@ -2,6 +2,7 @@ import React from 'react';
 
 interface Props {
   onBack: () => void;
+  key?: string;
 }
 
 const IELTS_BANDS = [

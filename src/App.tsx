@@ -24,19 +24,24 @@ import {
   Star
 } from 'lucide-react';
 import { FALLBACK_SCENARIOS, FALLBACK_TOPICS, FALLBACK_VOCAB } from './data/fallbacks';
-import { auth, signInWithGoogle, logout, saveUserProfile, getUserProfile, saveSession } from './firebase';
+import { auth, signInWithGoogle, logout, saveUserProfile, getUserProfile, saveSession, checkIsAdmin } from './firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { QuotaBar } from './components/QuotaBar';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ScoringGuide } from './components/ScoringGuide';
 import { quotaService } from './services/quotaService';
 
+async function authHeaders(): Promise<Record<string, string>> {
+  const token = await auth.currentUser?.getIdToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 // AI Proxy Helper with Retry Logic
 async function callAI(params: { model?: string, contents: any, config?: any }, retries = 2, delay = 2000) {
   try {
     const response = await fetch('/api/ai/generate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(await authHeaders()) },
       body: JSON.stringify(params)
     });
 
@@ -47,12 +52,16 @@ async function callAI(params: { model?: string, contents: any, config?: any }, r
     }
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error || 'AI request failed');
+      const body = await response.json().catch(() => ({}));
+      const error = new Error(body.error || 'AI request failed') as Error & { status?: number };
+      error.status = response.status;
+      throw error;
     }
     return response.json();
-  } catch (error) {
-    if (retries > 0) {
+  } catch (error: any) {
+    // Client errors (bad request, not signed in, rate limited) won't succeed on retry.
+    const isClientError = error.status >= 400 && error.status < 500;
+    if (retries > 0 && !isClientError) {
       console.warn(`Request failed. Retrying in ${delay}ms... (${retries} retries left)`);
       await new Promise(resolve => setTimeout(resolve, delay));
       return callAI(params, retries - 1, delay * 2);
@@ -122,14 +131,8 @@ export default function App() {
           setAppState('onboarding');
         }
       } else {
-        // Fallback to local storage if not logged in
-        const savedProfile = localStorage.getItem('userProfile');
-        if (savedProfile) {
-          setUserProfile(JSON.parse(savedProfile));
-          setAppState('scenarios');
-        } else {
-          setAppState('onboarding');
-        }
+        // AI features need an account, so signed-out visitors start at the welcome screen.
+        setAppState('onboarding');
       }
       // Load quota
       if (currentUser) {
@@ -675,19 +678,19 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
             <p className="text-slate-500 text-lg mb-12 leading-relaxed">Let's find your starting point. Answer 3 quick questions to get your IELTS-based level.</p>
             
             <div className="flex flex-col gap-4 max-w-xs mx-auto">
-              <button 
-                onClick={() => setStep('testing')}
-                className="w-full bg-brand-600 text-white px-10 py-4 rounded-2xl font-bold shadow-xl shadow-brand-100 hover:bg-brand-700 hover:scale-105 transition-all flex items-center justify-center gap-2"
-              >
-                Start Assessment <ChevronRight size={20} />
-              </button>
-
-              {!user && (
+              {user ? (
+                <button 
+                  onClick={() => setStep('testing')}
+                  className="w-full bg-brand-600 text-white px-10 py-4 rounded-2xl font-bold shadow-xl shadow-brand-100 hover:bg-brand-700 hover:scale-105 transition-all flex items-center justify-center gap-2"
+                >
+                  Start Assessment <ChevronRight size={20} />
+                </button>
+              ) : (
                 <button 
                   onClick={onLogin}
-                  className="w-full bg-white text-slate-900 border-2 border-slate-100 px-10 py-4 rounded-2xl font-bold hover:border-brand-100 hover:bg-brand-50/30 transition-all flex items-center justify-center gap-2"
+                  className="w-full bg-brand-600 text-white px-10 py-4 rounded-2xl font-bold shadow-xl shadow-brand-100 hover:bg-brand-700 hover:scale-105 transition-all flex items-center justify-center gap-2"
                 >
-                  Sign in with Google
+                  Sign in with Google to start
                 </button>
               )}
 
@@ -1767,7 +1770,7 @@ function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboa
     setDiagDetails(null);
 
     try {
-      const response = await fetch('/api/diagnostics');
+      const response = await fetch('/api/diagnostics', { headers: await authHeaders() });
       const data = await response.json();
 
       if (data.status === 'success') {
@@ -1775,7 +1778,7 @@ function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboa
         setDiagMessage(data.message);
       } else {
         setDiagStatus('error');
-        setDiagMessage(data.message);
+        setDiagMessage(data.message || data.error);
         setDiagDetails(data.details);
       }
     } catch (error: any) {
@@ -1786,8 +1789,11 @@ function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboa
     }
   };
 
-  const ADMIN_EMAILS = ['thisisbaebae@gmail.com'];
-  const isAdmin = ADMIN_EMAILS.includes(user?.email || '');
+  const [isAdmin, setIsAdmin] = useState(false);
+  useEffect(() => {
+    setIsAdmin(false);
+    if (user) checkIsAdmin(user.uid).then(setIsAdmin);
+  }, [user]);
 
   return (
     <motion.div 

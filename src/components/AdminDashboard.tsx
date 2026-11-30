@@ -5,6 +5,7 @@ import { User } from 'firebase/auth';
 interface Props {
   user: User | null;
   onBack: () => void;
+  key?: string;
 }
 
 function todayUTC() {
@@ -130,7 +131,7 @@ export function AdminDashboard({ user, onBack }: Props) {
               {[
                 { label: 'Firebase Console — Firestore usage + Auth users', url: 'https://console.firebase.google.com/project/gen-lang-client-0515745813/firestore' },
                 { label: 'Google AI Studio — Gemini API rate limits + token usage', url: 'https://aistudio.google.com/rate-limit' },
-                { label: 'Vercel — Deployments, logs, analytics', url: 'https://vercel.com/ivygirl0624-2016s-projects/english-daily-training' },
+                { label: 'Vercel — Deployments, logs, analytics', url: 'https://vercel.com/dashboard' },
               ].map(link => (
                 <a key={link.url} href={link.url} target="_blank" rel="noopener noreferrer"
                   style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 14px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 12, textDecoration: 'none', color: '#334155', fontSize: 13 }}>

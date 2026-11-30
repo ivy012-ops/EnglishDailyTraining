@@ -22,6 +22,15 @@ export const signInWithGoogle = async () => {
 
 export const logout = () => signOut(auth);
 
+// Admins are documents in the `admins` collection, so no emails live in the code.
+export const checkIsAdmin = async (uid: string) => {
+  try {
+    return (await getDoc(doc(db, 'admins', uid))).exists();
+  } catch {
+    return false;
+  }
+};
+
 // Firestore Helpers
 export const saveUserProfile = async (uid: string, data: any) => {
   try {

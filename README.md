@@ -94,6 +94,14 @@ npm run dev
 
 Open [http://localhost:3000](http://localhost:3000) in your browser.
 
+### Security setup
+
+- Keep `GEMINI_API_KEY` in `.env.local` or your host's environment variables. Never commit it or pass it to the frontend build.
+- The `apiKey` in `firebase-applet-config.json` is a public Firebase identifier. Restrict it in Google Cloud Console and make sure it cannot call the Generative Language API.
+- AI endpoints require a signed-in user. Add your site's domain to Firebase Auth's authorized domains.
+- To make someone an admin, create a document at `admins/{their Auth UID}` in Firestore.
+- Deploy database rules after changing them: `npx firebase-tools deploy --only firestore:rules`
+
 ---
 
 ## Project Structure

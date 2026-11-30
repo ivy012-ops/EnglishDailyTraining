@@ -26,10 +26,15 @@ jobs:
 
       - name: Build
         run: npm run build
-        env:
-          # If you want the AI to work on the deployed site, 
-          # add GEMINI_API_KEY to your GitHub Repository Secrets.
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        # Never pass server secrets to the frontend build: anything in dist/ is public.
+
+      - name: Block leaked API keys
+        run: |
+          allowed=$(node -p "require('./firebase-applet-config.json').apiKey")
+          if grep -rhoE 'AIza[0-9A-Za-z_-]{35}' dist | grep -vxF "$allowed" | grep -q .; then
+            echo "::error::Unexpected Google API key found in the build output"
+            exit 1
+          fi
 
       - name: Deploy
         uses: peaceiris/actions-gh-pages@v4

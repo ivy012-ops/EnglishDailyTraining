@@ -2,35 +2,117 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Users can read/write only their own profile
-    match /users/{userId} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+    function signedIn() {
+      return request.auth != null;
     }
 
-    // Quotas: users can read/update own doc; admin can read all
+    function isOwner(userId) {
+      return signedIn() && request.auth.uid == userId;
+    }
+
+    // Create admins/{uid} in the Firebase console to grant admin access.
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function pad(n) {
+      return (n < 10 ? '0' : '') + string(n);
+    }
+
+    // YYYY-MM-DD in UTC, taken from the server clock
+    function today() {
+      return string(request.time.year()) + '-' + pad(request.time.month())
+        + '-' + pad(request.time.day());
+    }
+
+    match /admins/{userId} {
+      allow get: if isOwner(userId);
+      allow write: if false;
+    }
+
+    // Users can read/write only their own profile
+    match /users/{userId} {
+      allow read, write: if isOwner(userId);
+    }
+
+    // Quotas: owners may only start at zero, count up, or reset on a new day
     match /quotas/{userId} {
-      allow read:   if request.auth != null && (request.auth.uid == userId || request.auth.token.email == 'thisisbaebae@gmail.com');
-      allow create, update: if request.auth != null && request.auth.uid == userId;
+      allow read: if isOwner(userId) || isAdmin();
+
+      allow create: if isOwner(userId)
+        && request.resource.data.keys().hasOnly(['userId', 'dailyLimit', 'dailyUsed',
+             'lastResetDate', 'totalSessionsAllTime', 'lastSessionDate', 'createdAt'])
+        && request.resource.data.userId == userId
+        && request.resource.data.dailyLimit == 5
+        && request.resource.data.dailyUsed == 0
+        && request.resource.data.totalSessionsAllTime == 0;
+
+      allow update: if isOwner(userId) && (isDailyReset() || isConsume());
       allow delete: if false;
+
+      function changed() {
+        return request.resource.data.diff(resource.data).affectedKeys();
+      }
+
+      function isDailyReset() {
+        return changed().hasOnly(['dailyUsed', 'lastResetDate'])
+          && resource.data.lastResetDate != today()
+          && request.resource.data.lastResetDate == today()
+          && request.resource.data.dailyUsed == 0;
+      }
+
+      function isConsume() {
+        return changed().hasOnly(['dailyUsed', 'totalSessionsAllTime', 'lastSessionDate'])
+          && request.resource.data.dailyUsed - resource.data.dailyUsed in [0, 1]
+          && request.resource.data.totalSessionsAllTime
+             == resource.data.totalSessionsAllTime + 1;
+      }
     }
 
     // Sessions belong to the user who created them
     match /sessions/{sessionId} {
-      allow read:   if request.auth != null && request.auth.uid == resource.data.userId;
-      allow create: if request.auth != null && request.auth.uid == request.resource.data.userId;
+      allow read:   if signedIn() && request.auth.uid == resource.data.userId;
+      allow create: if signedIn() && request.auth.uid == request.resource.data.userId;
       allow update, delete: if false;
     }
 
-    // Shared content is readable by any authenticated user; only admins write
+    // Shared content is readable by any authenticated user; writes are blocked
     match /shared/{document=**} {
-      allow read:  if request.auth != null;
+      allow read:  if signedIn();
       allow write: if false;
     }
 
-    // Platform stats — admin read, any auth user can increment (write)
+    // Platform stats: admins read and seed; users may only add 1 to a counter
     match /_platform/stats {
-      allow read:  if request.auth != null && request.auth.token.email == 'thisisbaebae@gmail.com';
-      allow write: if request.auth != null;
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() || (signedIn() && isCounterBump());
+      allow delete: if false;
+
+      function before() {
+        return resource == null ? {} : resource.data;
+      }
+
+      function stepOk(field) {
+        return request.resource.data.get(field, 0) - before().get(field, 0) in [0, 1];
+      }
+
+      function dayOk() {
+        let newDays = request.resource.data.get('sessionsByDay', {});
+        let oldDays = before().get('sessionsByDay', {});
+        let changedDays = newDays.diff(oldDays).affectedKeys();
+        return changedDays.size() == 0
+          || (changedDays.hasOnly([today()])
+              && newDays[today()] == oldDays.get(today(), 0) + 1);
+      }
+
+      function isCounterBump() {
+        return request.resource.data.diff(before()).affectedKeys()
+                 .hasOnly(['totalUsers', 'totalSessionsAllTime', 'sessionsByDay'])
+          && stepOk('totalUsers')
+          && stepOk('totalSessionsAllTime')
+          && dayOk();
+      }
     }
   }
 }

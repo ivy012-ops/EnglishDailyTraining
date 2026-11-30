@@ -132,7 +132,7 @@ class QuotaService {
     if (!isPreRecorded) {
       await setDoc(STATS_DOC, {
         totalSessionsAllTime: increment(1),
-        [`sessionsByDay.${todayUTC()}`]: increment(1),
+        sessionsByDay: { [todayUTC()]: increment(1) },
       }, { merge: true }).catch(() => {});
     }
   }
