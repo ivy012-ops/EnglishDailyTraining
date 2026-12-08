@@ -176,15 +176,22 @@ export default function App() {
       updatedProfile.sessionHistory = [record, ...updatedProfile.sessionHistory].slice(0, 30);
     }
 
+    // Count the session now, in parallel with the level check below. A session uses one of
+    // today's sessions only once it's finished with at least one answer.
+    const answered = (sessionData?.messages || []).some((m: any) => m.role === 'user' && String(m.text || '').trim());
+    const completion = (user && sessionData?.sessionId && answered)
+      ? completeAISession(sessionData.sessionId).catch(e => { console.error('[Quota] complete error', e); })
+      : Promise.resolve();
+
     // 2. Check for Level Up (only if not already C1)
-    if (sessionData?.sessionId && userProfile.level !== 'C1') {
+    if (sessionData?.sessionId && answered && userProfile.level !== 'C1') {
       try {
         const prompt = `
           Analyze this English practice session. 
           Current Level: ${userProfile.level}
           
-          Transcript:
-          ${sessionData.messages.map((m: any) => `${m.role}: ${m.text}`).join('\n')}
+          Learner's answers:
+          ${sessionData.messages.filter((m: any) => m.role === 'user').map((m: any, i: number) => `${i + 1}. ${m.text}`).join('\n')}
           
           Criteria for Level Up to ${userProfile.level === 'B1' ? 'B2' : 'C1'}:
           1. Use of precise vocabulary (not just basic words).
@@ -204,7 +211,7 @@ export default function App() {
           config: { responseMimeType: "application/json" }
         });
 
-        const result = JSON.parse(response.text || "{}");
+        const result = parseAIJson(response.text);
         if (result.shouldPromote) {
           const nextLevel: ProficiencyLevel = userProfile.level === 'B1' ? 'B2' : 'C1';
           setShowLevelUp({ from: userProfile.level, to: nextLevel });
@@ -215,13 +222,7 @@ export default function App() {
       }
     }
 
-    // A session uses one of today's sessions only once it's finished with at least one answer
-    const answered = (sessionData?.messages || []).some((m: any) => m.role === 'user' && String(m.text || '').trim());
-    if (user && sessionData?.sessionId && answered) {
-      try {
-        await completeAISession(sessionData.sessionId);
-      } catch (e) { console.error('[Quota] complete error', e); }
-    }
+    await completion;
     if (user) {
       try {
         const q = await quotaService.getUserQuota(user.uid);
@@ -232,10 +233,10 @@ export default function App() {
     setUserProfile(updatedProfile);
     
     if (user) {
-      await saveUserProfile(user.uid, updatedProfile);
-      if (sessionData) {
-        await saveSession(user.uid, sessionData);
-      }
+      await Promise.all([
+        saveUserProfile(user.uid, updatedProfile),
+        sessionData ? saveSession(user.uid, sessionData) : Promise.resolve(),
+      ]).catch(e => console.error('[Profile] save error', e));
     } else {
       localStorage.setItem('userProfile', JSON.stringify(updatedProfile));
     }
@@ -424,10 +425,11 @@ export default function App() {
               scenarioId={selectedScenario}
               userId={user?.uid ?? null}
               onBack={() => setAppState('scenarios')}
-              onComplete={async (data) => {
+              onComplete={(data) => {
+                // Show results right away; counting, level check and saving finish in the background
                 setConversationResult(data);
-                await handleSessionComplete(data);
                 setAppState('conversation-result');
+                void handleSessionComplete(data);
               }}
             />
           )}
