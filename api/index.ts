@@ -2,7 +2,7 @@ import express, { NextFunction, Request, Response } from "express";
 import dotenv from "dotenv";
 import { generateWithFallback } from "./_gemini.js";
 import { adminAuth } from "./_firebaseAdmin.js";
-import { startSession, useSessionCall } from "./_sessions.js";
+import { getStatus, startSession, useSessionCall } from "./_sessions.js";
 import { ApiError, clampConfig, isFeature, MAX_PROMPT_CHARS } from "./_rules.js";
 
 dotenv.config();
@@ -59,6 +59,16 @@ app.post("/api/session/start", requireUser, async (req: AuthedRequest, res) => {
     if (!isFeature(feature)) throw new ApiError(400, "bad_request", "Unknown practice type.");
     const result = await startSession(req.uid!, feature);
     res.json(result);
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// The signed-in user's plan and today's usage, read by the server so it works
+// whatever the deployed Firestore rules are.
+app.get("/api/me", requireUser, async (req: AuthedRequest, res) => {
+  try {
+    res.json(await getStatus(req.uid!));
   } catch (error) {
     sendError(res, error);
   }

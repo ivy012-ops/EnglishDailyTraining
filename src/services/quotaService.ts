@@ -3,6 +3,7 @@
 // Firestore rules block client writes to quotas, entitlements and platform stats.
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
+import { authedFetch } from '../lib/aiClient';
 
 const STATS_DOC = doc(db, '_platform', 'stats');
 const DEFAULT_FREE_LIMIT = 5; // matches FREE_DAILY_SESSIONS default on the server
@@ -38,16 +39,6 @@ function todayUTC(): string {
   return new Date().toISOString().split('T')[0];
 }
 
-function isActive(ent: any): boolean {
-  if (!ent || ent.pro !== true) return false;
-  const exp = ent.expiresAt;
-  if (exp === undefined || exp === null) return true;
-  const ms = typeof exp === 'number' ? exp
-    : typeof exp === 'string' ? Date.parse(exp)
-    : typeof exp?.toMillis === 'function' ? exp.toMillis() : NaN;
-  return Number.isFinite(ms) && ms > Date.now();
-}
-
 // ─── Service ──────────────────────────────────────────────────────────────────
 
 class QuotaService {
@@ -62,11 +53,14 @@ class QuotaService {
     return quota;
   }
 
-  /** Whether the user has an active Pro subscription (set by the server or by hand in Firestore). */
-  async isPro(userId: string): Promise<boolean> {
+  /** Whether the user has an active Pro subscription. Asked of the server, which reads
+   *  entitlements/{uid} (set by store billing later, or by hand in Firestore). */
+  async isPro(_userId: string): Promise<boolean> {
     try {
-      const snap = await getDoc(doc(db, 'entitlements', userId));
-      return snap.exists() && isActive(snap.data());
+      const response = await authedFetch('/api/me');
+      if (!response.ok) return false;
+      const status = await response.json();
+      return status.isPro === true;
     } catch {
       return false;
     }

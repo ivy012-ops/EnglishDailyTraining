@@ -69,3 +69,26 @@ export async function useSessionCall(uid: string, sessionId: string): Promise<Fe
     return session!.feature;
   });
 }
+
+export interface Status {
+  isPro: boolean;
+  dailyLimit: number;
+  dailyUsed: number;
+  remaining: number;
+}
+
+/** Plan and today's usage for display. Read-only. */
+export async function getStatus(uid: string): Promise<Status> {
+  const db = adminDb();
+  const now = Date.now();
+  const limits = readLimits(process.env);
+  const [quotaSnap, entSnap] = await Promise.all([
+    db.doc(`quotas/${uid}`).get(),
+    db.doc(`entitlements/${uid}`).get(),
+  ]);
+  const isPro = isProActive(entSnap.data() as Entitlement | undefined, now);
+  const quota = quotaSnap.data() as Partial<QuotaDoc> | undefined;
+  const dailyLimit = isPro ? limits.proDaily : limits.freeDaily;
+  const dailyUsed = quota?.lastResetDate === todayUTC(now) ? quota.dailyUsed ?? 0 : 0;
+  return { isPro, dailyLimit, dailyUsed, remaining: Math.max(0, dailyLimit - dailyUsed) };
+}
