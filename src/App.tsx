@@ -30,7 +30,7 @@ import { onAuthStateChanged, User } from 'firebase/auth';
 import { QuotaBar } from './components/QuotaBar';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ScoringGuide } from './components/ScoringGuide';
-import { quotaService } from './services/quotaService';
+import { quotaService, QuotaStatus } from './services/quotaService';
 import { AISession, callAI, completeAISession, onAILimit, authedFetch, LimitCode } from './lib/aiClient';
 
 // Parse JSON from a model response, tolerating ```json fences or extra text around it
@@ -81,6 +81,7 @@ export default function App() {
   const [showQuotaModal, setShowQuotaModal] = React.useState(false);
   const [showProModal, setShowProModal] = React.useState(false);
   const [isPro, setIsPro] = React.useState(false);
+  const [quotaStatus, setQuotaStatus] = React.useState<QuotaStatus | null>(null);
 
   // The server refuses AI calls it shouldn't serve; show the matching message.
   useEffect(() => onAILimit((code: LimitCode) => {
@@ -128,16 +129,11 @@ export default function App() {
           setAppState('onboarding');
         }
       }
-      // Load quota and Pro status
-      setIsPro(currentUser ? await quotaService.isPro(currentUser.uid) : false);
-      if (currentUser) {
-        try {
-          const q = await quotaService.getUserQuota(currentUser.uid);
-          if (q) {
-            setQuotaRemaining(Math.max(0, q.dailyLimit - q.dailyUsed));
-          }
-        } catch (e) { console.error('[Quota] load error', e); }
-      }
+      // Load plan and usage from the server
+      const status = currentUser ? await quotaService.getStatus() : null;
+      setQuotaStatus(status);
+      setIsPro(status?.isPro === true);
+      if (status) setQuotaRemaining(status.remaining);
       setIsAuthLoading(false);
     });
     return () => unsubscribe();
@@ -236,10 +232,11 @@ export default function App() {
 
     await completion;
     if (user) {
-      try {
-        const q = await quotaService.getUserQuota(user.uid);
-        if (q) setQuotaRemaining(Math.max(0, q.dailyLimit - q.dailyUsed));
-      } catch (e) { console.error('[Quota] refresh error', e); }
+      const status = await quotaService.getStatus();
+      if (status) {
+        setQuotaStatus(status);
+        setQuotaRemaining(status.remaining);
+      }
     }
 
     setUserProfile(updatedProfile);
@@ -298,6 +295,12 @@ export default function App() {
   const handleLogout = async () => {
     try {
       await logout();
+      // Don't carry the previous account's level, plan or usage into the signed-out app
+      localStorage.removeItem('userProfile');
+      setUserProfile({ level: null, sessionsCompleted: 0, averageLatency: 0, fillerWordFrequency: 0, sessionHistory: [] });
+      setIsPro(false);
+      setQuotaStatus(null);
+      setConversationResult(null);
       setAppState('onboarding');
     } catch (error) {
       console.error("Logout failed", error);
@@ -385,8 +388,8 @@ export default function App() {
               key="onboarding" 
               onComplete={handleOnboardingComplete} 
               onLevelDetected={saveLevel}
-              onCancel={userProfile.level ? () => setAppState('scenarios') : undefined}
-              currentLevel={userProfile.level}
+              onCancel={user && userProfile.level ? () => setAppState('scenarios') : undefined}
+              currentLevel={user ? userProfile.level : null}
               onLogin={handleLogin} 
               user={user} 
               error={authError}
@@ -403,7 +406,7 @@ export default function App() {
               onSelect={async (id) => {
                 if (!user) { await handleLogin(); return; }
                 if (!isPro) { setShowProModal(true); return; }
-                const check = await quotaService.canStartSession(user.uid);
+                const check = await quotaService.canStartSession();
                 if (!check.allowed) {
                   setShowQuotaModal(true);
                   return;
@@ -414,7 +417,7 @@ export default function App() {
               }}
               onDailyPractice={async () => {
                 if (!user) { await handleLogin(); return; }
-                const check = await quotaService.canStartSession(user.uid);
+                const check = await quotaService.canStartSession();
                 if (!check.allowed) {
                   setShowQuotaModal(true);
                   return;
@@ -423,7 +426,7 @@ export default function App() {
               }}
               onDailyVocab={async () => {
                 if (!user) { await handleLogin(); return; }
-                const check = await quotaService.canStartSession(user.uid);
+                const check = await quotaService.canStartSession();
                 if (!check.allowed) {
                   setShowQuotaModal(true);
                   return;
@@ -513,13 +516,29 @@ export default function App() {
           <div style={{ background:'#fff', borderRadius:24, padding:'32px 28px', maxWidth:360, width:'100%', textAlign:'center' }}
             onClick={e => e.stopPropagation()}>
             <div style={{ fontSize:40, marginBottom:12 }}>⏰</div>
-            <h3 style={{ fontSize:20, fontWeight:700, color:'#0f172a', marginBottom:10 }}>Daily limit reached</h3>
-            <p style={{ fontSize:14, color:'#64748b', lineHeight:1.6, marginBottom:20 }}>
-              You've used all of today's practice sessions.<br />Come back tomorrow for a fresh set.
-            </p>
-            <div style={{ background:'#f8fafc', border:'1px solid #e2e8f0', borderRadius:12, padding:'12px 16px', marginBottom:20, fontSize:13, color:'#475569' }}>
-              🔄 Resets at <strong>midnight UTC</strong>
-            </div>
+            {quotaStatus?.period === 'day' ? (
+              <>
+                <h3 style={{ fontSize:20, fontWeight:700, color:'#0f172a', marginBottom:10 }}>Daily limit reached</h3>
+                <p style={{ fontSize:14, color:'#64748b', lineHeight:1.6, marginBottom:20 }}>
+                  You've used all of today's practice sessions.<br />Come back tomorrow for a fresh set.
+                </p>
+                <div style={{ background:'#f8fafc', border:'1px solid #e2e8f0', borderRadius:12, padding:'12px 16px', marginBottom:20, fontSize:13, color:'#475569' }}>
+                  🔄 Resets at <strong>midnight UTC</strong>
+                </div>
+              </>
+            ) : (
+              <>
+                <h3 style={{ fontSize:20, fontWeight:700, color:'#0f172a', marginBottom:10 }}>Weekly free sessions used</h3>
+                <p style={{ fontSize:14, color:'#64748b', lineHeight:1.6, marginBottom:20 }}>
+                  The free plan includes {quotaStatus?.limit ?? 3} practice sessions per week.<br />
+                  SpeakFlow Pro (coming soon) gives you daily sessions and Real-life Scenarios.
+                </p>
+                <div style={{ background:'#f8fafc', border:'1px solid #e2e8f0', borderRadius:12, padding:'12px 16px', marginBottom:20, fontSize:13, color:'#475569' }}>
+                  🔄 Resets <strong>Monday 00:00 UTC</strong>
+                  {quotaStatus?.resetsAt && <> ({new Date(quotaStatus.resetsAt).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })} your time)</>}
+                </div>
+              </>
+            )}
             <button
               onClick={() => setShowQuotaModal(false)}
               style={{ width:'100%', padding:14, background:'#0f172a', color:'#fff', border:'none', borderRadius:12, fontSize:14, fontWeight:600, cursor:'pointer' }}>

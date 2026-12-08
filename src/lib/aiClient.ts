@@ -65,7 +65,7 @@ async function toError(response: Response): Promise<Error> {
 export interface StartedSession {
   sessionId: string;
   remaining: number;
-  dailyLimit: number;
+  limit: number;
   isPro: boolean;
 }
 

@@ -1,26 +1,21 @@
 // src/services/quotaService.ts
-// Read-only view of quotas and Pro status. Only the server (api/_sessions.ts) can change them;
-// Firestore rules block client writes to quotas, entitlements and platform stats.
+// Read-only view of plan and usage, asked of the server (/api/me). Only the server
+// changes quotas; Firestore rules block client writes.
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { authedFetch } from '../lib/aiClient';
 
 const STATS_DOC = doc(db, '_platform', 'stats');
-const DEFAULT_FREE_LIMIT = 5; // matches FREE_DAILY_SESSIONS default on the server
-
-// ─── Types ────────────────────────────────────────────────────────────────────
 
 export type SessionType = 'scenario' | 'impromptu' | 'vocab' | 'placement';
 
-export interface UserQuota {
-  userId: string;
-  dailyLimit: number;       // sessions allowed per day
-  dailyUsed: number;        // sessions used today (0 if the stored day is old)
-  lastResetDate: string;    // YYYY-MM-DD (UTC)
-  totalSessionsAllTime: number;
-  lastSessionDate: string;
-  createdAt: string;
-  plan?: 'free' | 'pro';
+export interface QuotaStatus {
+  isPro: boolean;
+  period: 'day' | 'week';   // free plan counts per week, Pro per day
+  limit: number;
+  used: number;
+  remaining: number;
+  resetsAt: string;         // ISO time the period resets
 }
 
 export interface PlatformStats {
@@ -32,53 +27,36 @@ export interface PlatformStats {
 export interface QuotaCheckResult {
   allowed: boolean;
   reason?: string;
-  remainingToday: number;
+  remaining: number;
 }
-
-function todayUTC(): string {
-  return new Date().toISOString().split('T')[0];
-}
-
-// ─── Service ──────────────────────────────────────────────────────────────────
 
 class QuotaService {
-  /** Today's quota for display. A stored day that isn't today reads as 0 used. */
-  async getUserQuota(userId: string): Promise<UserQuota | null> {
-    const snap = await getDoc(doc(db, 'quotas', userId));
-    if (!snap.exists()) return null;
-    const quota = snap.data() as UserQuota;
-    if (quota.lastResetDate !== todayUTC()) {
-      return { ...quota, dailyUsed: 0, lastResetDate: todayUTC() };
-    }
-    return quota;
-  }
-
-  /** Whether the user has an active Pro subscription. Asked of the server, which reads
-   *  entitlements/{uid} (set by store billing later, or by hand in Firestore). */
-  async isPro(_userId: string): Promise<boolean> {
+  /** Plan and usage for the current period, or null if the server can't be reached. */
+  async getStatus(): Promise<QuotaStatus | null> {
     try {
       const response = await authedFetch('/api/me');
-      if (!response.ok) return false;
-      const status = await response.json();
-      return status.isPro === true;
+      return response.ok ? await response.json() : null;
     } catch {
-      return false;
+      return null;
     }
   }
 
-  /** UI pre-check only; the server makes the real decision when a session starts. */
-  async canStartSession(userId: string): Promise<QuotaCheckResult> {
-    const quota = await this.getUserQuota(userId);
-    const limit = quota?.dailyLimit ?? DEFAULT_FREE_LIMIT;
-    const remaining = Math.max(0, limit - (quota?.dailyUsed ?? 0));
-    if (remaining <= 0) {
+  async isPro(): Promise<boolean> {
+    return (await this.getStatus())?.isPro === true;
+  }
+
+  /** UI pre-check only; the server makes the real decision when a session opens. */
+  async canStartSession(): Promise<QuotaCheckResult> {
+    const status = await this.getStatus();
+    if (!status) return { allowed: true, remaining: 0 }; // let the server decide
+    if (status.remaining <= 0) {
       return {
         allowed: false,
-        reason: `You've used all ${limit} sessions today. Come back tomorrow!`,
-        remainingToday: 0,
+        reason: status.period === 'week' ? 'Weekly limit reached' : 'Daily limit reached',
+        remaining: 0,
       };
     }
-    return { allowed: true, remainingToday: remaining };
+    return { allowed: true, remaining: status.remaining };
   }
 
   async getPlatformStats(): Promise<PlatformStats | null> {

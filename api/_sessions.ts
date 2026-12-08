@@ -1,13 +1,14 @@
 import { admin } from "./_firebaseAdmin.js";
 import {
-  decideCall, decideComplete, decideStart, isProActive, readLimits, todayUTC,
+  currentQuota, decideCall, decideComplete, decideStart, isProActive, periodFor, readLimits, todayUTC,
+  Period,
   Entitlement, Feature, QuotaDoc, SessionDoc,
 } from "./_rules.js";
 
 export interface StartResult {
   sessionId: string;
   remaining: number;
-  dailyLimit: number;
+  limit: number;
   isPro: boolean;
 }
 
@@ -45,7 +46,7 @@ export async function startSession(uid: string, feature: Feature): Promise<Start
   return {
     sessionId: sessionRef.id,
     remaining: result.decision.remaining,
-    dailyLimit: result.decision.quota.dailyLimit,
+    limit: result.decision.quota.limit,
     isPro: result.isPro,
   };
 }
@@ -105,12 +106,14 @@ export async function completeSession(uid: string, sessionId: string): Promise<C
 
 export interface Status {
   isPro: boolean;
-  dailyLimit: number;
-  dailyUsed: number;
+  period: Period;
+  limit: number;
+  used: number;
   remaining: number;
+  resetsAt: string; // ISO time the period resets
 }
 
-/** Plan and today's usage for display. Read-only. */
+/** Plan and usage for the current period, for display. Read-only. */
 export async function getStatus(uid: string): Promise<Status> {
   const { db } = await admin();
   const now = Date.now();
@@ -120,8 +123,13 @@ export async function getStatus(uid: string): Promise<Status> {
     db.doc(`entitlements/${uid}`).get(),
   ]);
   const isPro = isProActive(entSnap.data() as Entitlement | undefined, now);
-  const quota = quotaSnap.data() as Partial<QuotaDoc> | undefined;
-  const dailyLimit = isPro ? limits.proDaily : limits.freeDaily;
-  const dailyUsed = quota?.lastResetDate === todayUTC(now) ? quota.dailyUsed ?? 0 : 0;
-  return { isPro, dailyLimit, dailyUsed, remaining: Math.max(0, dailyLimit - dailyUsed) };
+  const q = currentQuota(uid, quotaSnap.data() as Partial<QuotaDoc> | undefined, isPro, limits, now);
+  return {
+    isPro,
+    period: q.period,
+    limit: q.limit,
+    used: q.used,
+    remaining: Math.max(0, q.limit - q.used),
+    resetsAt: periodFor(isPro, limits, now).resetsAt,
+  };
 }

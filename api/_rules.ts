@@ -22,32 +22,36 @@ export const MAX_OUTPUT_TOKENS = 8192;
 export const MAX_PROMPT_CHARS = 40_000; // ~10k tokens; a full 5-minute transcript fits easily
 
 export interface Limits {
-  freeDaily: number;
-  proDaily: number;
+  freeWeekly: number; // free plan: sessions per UTC week (Mon–Sun)
+  proDaily: number;   // Pro plan: fair-use sessions per UTC day
 }
 
 export function readLimits(env: Record<string, string | undefined>): Limits {
   const num = (v: string | undefined, d: number) => {
     const n = Number(v);
-    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : d;
+    return v !== undefined && v !== "" && Number.isFinite(n) && n >= 0 ? Math.floor(n) : d;
   };
   return {
-    freeDaily: num(env.FREE_DAILY_SESSIONS, 5),
+    freeWeekly: num(env.FREE_WEEKLY_SESSIONS, 3),
     proDaily: num(env.PRO_DAILY_SESSIONS, 30),
   };
 }
 
+export type Period = "day" | "week";
+
 export interface QuotaDoc {
   userId: string;
-  dailyLimit: number;
-  dailyUsed: number;      // completed sessions today
-  startsToday: number;    // sessions opened today (finished or not)
-  lastResetDate: string; // YYYY-MM-DD (UTC)
-  placementUsed: number;
+  plan: "free" | "pro";
+  period: Period;
+  periodKey: string;      // "2026-12-08" (day) or the Monday that starts the week
+  limit: number;          // sessions allowed in this period
+  used: number;           // completed sessions in this period
+  starts: number;         // sessions opened in this period (finished or not)
+  placementDate: string;  // YYYY-MM-DD (UTC) of placementUsed
+  placementUsed: number;  // placement tests taken that day
   totalSessionsAllTime: number;
   lastSessionDate: string;
   createdAt: string;
-  plan: "free" | "pro";
 }
 
 export interface Entitlement {
@@ -64,6 +68,22 @@ export class ApiError extends Error {
 
 export function todayUTC(now: number): string {
   return new Date(now).toISOString().slice(0, 10);
+}
+
+/** Monday (UTC) of the week containing `now`, as YYYY-MM-DD. */
+export function weekStartUTC(now: number): string {
+  const d = new Date(now);
+  const sinceMonday = (d.getUTCDay() + 6) % 7;
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - sinceMonday)).toISOString().slice(0, 10);
+}
+
+export function periodFor(isPro: boolean, limits: Limits, now: number): { period: Period; periodKey: string; limit: number; resetsAt: string } {
+  if (isPro) {
+    const key = todayUTC(now);
+    return { period: "day", periodKey: key, limit: limits.proDaily, resetsAt: new Date(Date.parse(key) + 864e5).toISOString() };
+  }
+  const key = weekStartUTC(now);
+  return { period: "week", periodKey: key, limit: limits.freeWeekly, resetsAt: new Date(Date.parse(key) + 7 * 864e5).toISOString() };
 }
 
 export function isFeature(v: unknown): v is Feature {
@@ -88,25 +108,35 @@ export interface StartDecision {
 }
 
 // Opening a session is free; it counts when it is completed. To stop the AI being used
-// for free by never finishing, each day allows a few times the session limit in openings.
+// for free by never finishing, each period allows a few times the session limit in openings.
 export const STARTS_PER_SESSION = 3;
 
-function baseQuota(uid: string, existing: Partial<QuotaDoc> | undefined, isPro: boolean, limits: Limits, now: number): QuotaDoc {
-  const today = todayUTC(now);
+export function currentQuota(uid: string, existing: Partial<QuotaDoc> | undefined, isPro: boolean, limits: Limits, now: number): QuotaDoc {
   const iso = new Date(now).toISOString();
-  const sameDay = existing?.lastResetDate === today;
+  const today = todayUTC(now);
+  const p = periodFor(isPro, limits, now);
+  const samePeriod = existing?.period === p.period && existing?.periodKey === p.periodKey;
+  const samePlacementDay = existing?.placementDate === today;
   return {
     userId: uid,
-    dailyLimit: isPro ? limits.proDaily : limits.freeDaily,
-    dailyUsed: sameDay ? existing?.dailyUsed ?? 0 : 0,
-    startsToday: sameDay ? existing?.startsToday ?? 0 : 0,
-    lastResetDate: today,
-    placementUsed: sameDay ? existing?.placementUsed ?? 0 : 0,
+    plan: isPro ? "pro" : "free",
+    period: p.period,
+    periodKey: p.periodKey,
+    limit: p.limit,
+    used: samePeriod ? existing?.used ?? 0 : 0,
+    starts: samePeriod ? existing?.starts ?? 0 : 0,
+    placementDate: today,
+    placementUsed: samePlacementDay ? existing?.placementUsed ?? 0 : 0,
     totalSessionsAllTime: existing?.totalSessionsAllTime ?? 0,
     lastSessionDate: existing?.lastSessionDate ?? iso,
     createdAt: existing?.createdAt ?? iso,
-    plan: isPro ? "pro" : "free",
   };
+}
+
+function limitMessage(q: QuotaDoc): string {
+  return q.period === "week"
+    ? `You've used this week's ${q.limit} free sessions. They reset on Monday (UTC), or upgrade to Pro for more.`
+    : `You've used today's ${q.limit} sessions. They reset at midnight UTC.`;
 }
 
 /** Decide whether a user may open an AI session. Opening does not use a session. Throws ApiError when not allowed. */
@@ -124,24 +154,24 @@ export function decideStart(args: {
     throw new ApiError(402, "pro_required", "Real-life Scenarios are part of SpeakFlow Pro.");
   }
 
-  const base = baseQuota(uid, existing, isPro, limits, now);
-  const remaining = Math.max(0, base.dailyLimit - base.dailyUsed);
+  const base = currentQuota(uid, existing, isPro, limits, now);
+  const remaining = Math.max(0, base.limit - base.used);
 
   if (feature === "placement") {
     if (base.placementUsed >= PLACEMENT_PER_DAY) {
-      throw new ApiError(429, "placement_limit", "You've taken the placement test too many times today. Try again tomorrow.");
+      throw new ApiError(429, "placement_limit", "You've taken the placement test 3 times today. Your level wasn't changed — try again tomorrow.");
     }
     return { quota: { ...base, placementUsed: base.placementUsed + 1 }, isNewUser: !existing, remaining };
   }
 
-  if (base.dailyUsed >= base.dailyLimit) {
-    throw new ApiError(429, "daily_limit", `You've used today's session quota (${base.dailyLimit}). It resets at midnight UTC.`);
+  if (base.used >= base.limit) {
+    throw new ApiError(429, "daily_limit", limitMessage(base));
   }
-  if (base.startsToday >= base.dailyLimit * STARTS_PER_SESSION) {
-    throw new ApiError(429, "too_many_starts", "You've opened a lot of sessions without finishing them today. Please try again tomorrow.");
+  if (base.starts >= Math.max(base.limit, 1) * STARTS_PER_SESSION) {
+    throw new ApiError(429, "too_many_starts", "You've opened a lot of sessions without finishing them. Please finish one, or try again later.");
   }
 
-  return { quota: { ...base, startsToday: base.startsToday + 1 }, isNewUser: !existing, remaining };
+  return { quota: { ...base, starts: base.starts + 1 }, isNewUser: !existing, remaining };
 }
 
 export interface CompleteDecision {
@@ -150,7 +180,7 @@ export interface CompleteDecision {
   remaining: number;
 }
 
-/** A finished session uses one of today's sessions, once. Never blocked: the limit was checked when it opened. */
+/** A finished session uses one session from the current period, once. Never blocked: the limit was checked when it opened. */
 export function decideComplete(args: {
   uid: string;
   session: SessionDoc | undefined;
@@ -163,20 +193,15 @@ export function decideComplete(args: {
   if (!session) throw new ApiError(404, "session_not_found", "This practice session was not found.");
   if (session.uid !== uid) throw new ApiError(403, "session_forbidden", "This practice session belongs to another account.");
 
-  const base = baseQuota(uid, existing, isPro, limits, now);
+  const base = currentQuota(uid, existing, isPro, limits, now);
   if (session.counted || session.feature === "placement") {
-    return { quota: null, counted: false, remaining: Math.max(0, base.dailyLimit - base.dailyUsed) };
+    return { quota: null, counted: false, remaining: Math.max(0, base.limit - base.used) };
   }
-  const dailyUsed = base.dailyUsed + 1;
+  const used = base.used + 1;
   return {
-    quota: {
-      ...base,
-      dailyUsed,
-      totalSessionsAllTime: base.totalSessionsAllTime + 1,
-      lastSessionDate: new Date(now).toISOString(),
-    },
+    quota: { ...base, used, totalSessionsAllTime: base.totalSessionsAllTime + 1, lastSessionDate: new Date(now).toISOString() },
     counted: true,
-    remaining: Math.max(0, base.dailyLimit - dailyUsed),
+    remaining: Math.max(0, base.limit - used),
   };
 }
 
