@@ -40,7 +40,8 @@ export function readLimits(env: Record<string, string | undefined>): Limits {
 export interface QuotaDoc {
   userId: string;
   dailyLimit: number;
-  dailyUsed: number;
+  dailyUsed: number;      // completed sessions today
+  startsToday: number;    // sessions opened today (finished or not)
   lastResetDate: string; // YYYY-MM-DD (UTC)
   placementUsed: number;
   totalSessionsAllTime: number;
@@ -82,12 +83,33 @@ export function isProActive(ent: Entitlement | undefined, now: number): boolean 
 
 export interface StartDecision {
   quota: QuotaDoc;
-  counted: boolean; // true when this start uses one of today's sessions
   isNewUser: boolean;
   remaining: number;
 }
 
-/** Decide whether a user may start an AI session. Throws ApiError when not. */
+// Opening a session is free; it counts when it is completed. To stop the AI being used
+// for free by never finishing, each day allows a few times the session limit in openings.
+export const STARTS_PER_SESSION = 3;
+
+function baseQuota(uid: string, existing: Partial<QuotaDoc> | undefined, isPro: boolean, limits: Limits, now: number): QuotaDoc {
+  const today = todayUTC(now);
+  const iso = new Date(now).toISOString();
+  const sameDay = existing?.lastResetDate === today;
+  return {
+    userId: uid,
+    dailyLimit: isPro ? limits.proDaily : limits.freeDaily,
+    dailyUsed: sameDay ? existing?.dailyUsed ?? 0 : 0,
+    startsToday: sameDay ? existing?.startsToday ?? 0 : 0,
+    lastResetDate: today,
+    placementUsed: sameDay ? existing?.placementUsed ?? 0 : 0,
+    totalSessionsAllTime: existing?.totalSessionsAllTime ?? 0,
+    lastSessionDate: existing?.lastSessionDate ?? iso,
+    createdAt: existing?.createdAt ?? iso,
+    plan: isPro ? "pro" : "free",
+  };
+}
+
+/** Decide whether a user may open an AI session. Opening does not use a session. Throws ApiError when not allowed. */
 export function decideStart(args: {
   uid: string;
   feature: Feature;
@@ -97,54 +119,64 @@ export function decideStart(args: {
   now: number;
 }): StartDecision {
   const { uid, feature, existing, isPro, limits, now } = args;
-  const today = todayUTC(now);
-  const iso = new Date(now).toISOString();
-  const dailyLimit = isPro ? limits.proDaily : limits.freeDaily;
 
   if (PRO_ONLY.has(feature) && !isPro) {
     throw new ApiError(402, "pro_required", "Real-life Scenarios are part of SpeakFlow Pro.");
   }
 
-  const sameDay = existing?.lastResetDate === today;
-  const base: QuotaDoc = {
-    userId: uid,
-    dailyLimit,
-    dailyUsed: sameDay ? existing?.dailyUsed ?? 0 : 0,
-    lastResetDate: today,
-    placementUsed: sameDay ? existing?.placementUsed ?? 0 : 0,
-    totalSessionsAllTime: existing?.totalSessionsAllTime ?? 0,
-    lastSessionDate: existing?.lastSessionDate ?? iso,
-    createdAt: existing?.createdAt ?? iso,
-    plan: isPro ? "pro" : "free",
-  };
+  const base = baseQuota(uid, existing, isPro, limits, now);
+  const remaining = Math.max(0, base.dailyLimit - base.dailyUsed);
 
   if (feature === "placement") {
     if (base.placementUsed >= PLACEMENT_PER_DAY) {
       throw new ApiError(429, "placement_limit", "You've taken the placement test too many times today. Try again tomorrow.");
     }
-    return {
-      quota: { ...base, placementUsed: base.placementUsed + 1 },
-      counted: false,
-      isNewUser: !existing,
-      remaining: Math.max(0, dailyLimit - base.dailyUsed),
-    };
+    return { quota: { ...base, placementUsed: base.placementUsed + 1 }, isNewUser: !existing, remaining };
   }
 
-  if (base.dailyUsed >= dailyLimit) {
-    throw new ApiError(429, "daily_limit", `You've used today's session quota (${dailyLimit}). It resets at midnight UTC.`);
+  if (base.dailyUsed >= base.dailyLimit) {
+    throw new ApiError(429, "daily_limit", `You've used today's session quota (${base.dailyLimit}). It resets at midnight UTC.`);
+  }
+  if (base.startsToday >= base.dailyLimit * STARTS_PER_SESSION) {
+    throw new ApiError(429, "too_many_starts", "You've opened a lot of sessions without finishing them today. Please try again tomorrow.");
   }
 
+  return { quota: { ...base, startsToday: base.startsToday + 1 }, isNewUser: !existing, remaining };
+}
+
+export interface CompleteDecision {
+  quota: QuotaDoc | null; // null = nothing to change (already counted, or a placement test)
+  counted: boolean;
+  remaining: number;
+}
+
+/** A finished session uses one of today's sessions, once. Never blocked: the limit was checked when it opened. */
+export function decideComplete(args: {
+  uid: string;
+  session: SessionDoc | undefined;
+  existing: Partial<QuotaDoc> | undefined;
+  isPro: boolean;
+  limits: Limits;
+  now: number;
+}): CompleteDecision {
+  const { uid, session, existing, isPro, limits, now } = args;
+  if (!session) throw new ApiError(404, "session_not_found", "This practice session was not found.");
+  if (session.uid !== uid) throw new ApiError(403, "session_forbidden", "This practice session belongs to another account.");
+
+  const base = baseQuota(uid, existing, isPro, limits, now);
+  if (session.counted || session.feature === "placement") {
+    return { quota: null, counted: false, remaining: Math.max(0, base.dailyLimit - base.dailyUsed) };
+  }
   const dailyUsed = base.dailyUsed + 1;
   return {
     quota: {
       ...base,
       dailyUsed,
       totalSessionsAllTime: base.totalSessionsAllTime + 1,
-      lastSessionDate: iso,
+      lastSessionDate: new Date(now).toISOString(),
     },
     counted: true,
-    isNewUser: !existing,
-    remaining: Math.max(0, dailyLimit - dailyUsed),
+    remaining: Math.max(0, base.dailyLimit - dailyUsed),
   };
 }
 
@@ -153,6 +185,7 @@ export interface SessionDoc {
   feature: Feature;
   createdAt: number; // epoch ms
   calls: number;
+  counted?: boolean; // true once completed and counted
 }
 
 /** Decide whether one more AI call is allowed in this session. Throws ApiError when not. */

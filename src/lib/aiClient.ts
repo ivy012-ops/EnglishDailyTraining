@@ -20,11 +20,11 @@ export function onAILimit(handler: (code: LimitCode) => void): () => void {
 }
 
 const ACCESS_CODES = new Set([
-  'sign_in_required', 'invalid_token', 'pro_required', 'daily_limit', 'placement_limit',
+  'sign_in_required', 'invalid_token', 'pro_required', 'daily_limit', 'placement_limit', 'too_many_starts',
   'session_required', 'session_not_found', 'session_forbidden', 'session_expired',
   'session_call_limit', 'bad_request', 'admin_only', 'server_misconfigured',
 ]);
-const MODAL_CODES = new Set(['pro_required', 'daily_limit', 'placement_limit', 'sign_in_required', 'invalid_token']);
+const MODAL_CODES = new Set(['pro_required', 'daily_limit', 'placement_limit', 'too_many_starts', 'sign_in_required', 'invalid_token']);
 
 /** fetch() with the signed-in user's Firebase ID token attached. */
 export async function authedFetch(path: string, init: RequestInit = {}): Promise<Response> {
@@ -51,7 +51,8 @@ async function toError(response: Response): Promise<Error> {
   if (ACCESS_CODES.has(code)) {
     if (MODAL_CODES.has(code)) {
       window.dispatchEvent(new CustomEvent<LimitCode>(LIMIT_EVENT, {
-        detail: (code === 'invalid_token' ? 'sign_in_required' : code) as LimitCode,
+        detail: (code === 'invalid_token' ? 'sign_in_required'
+          : code === 'too_many_starts' ? 'daily_limit' : code) as LimitCode,
       }));
     }
     return new AIAccessError(code, message, response.status);
@@ -68,11 +69,21 @@ export interface StartedSession {
   isPro: boolean;
 }
 
-/** Ask the server to start (and count) a practice session. */
+/** Ask the server to open a practice session (free until it is completed). */
 export async function startAISession(feature: AIFeature): Promise<StartedSession> {
   const response = await authedFetch('/api/session/start', {
     method: 'POST',
     body: JSON.stringify({ feature }),
+  });
+  if (!response.ok) throw await toError(response);
+  return response.json();
+}
+
+/** Tell the server a session was finished. This is when it uses one of today's sessions. */
+export async function completeAISession(sessionId: string): Promise<{ counted: boolean; remaining: number }> {
+  const response = await authedFetch('/api/session/complete', {
+    method: 'POST',
+    body: JSON.stringify({ sessionId }),
   });
   if (!response.ok) throw await toError(response);
   return response.json();
@@ -101,8 +112,8 @@ export async function callAI(
 }
 
 /**
- * A practice session that starts lazily on its first AI call, so opening a screen
- * and leaving without using AI costs nothing. All calls from one screen share it.
+ * A practice session that opens lazily on its first AI call. It only uses one of
+ * today's sessions once completed (completeAISession). All calls from one screen share it.
  */
 export class AISession {
   id: string | null = null;

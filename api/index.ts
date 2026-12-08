@@ -2,7 +2,7 @@ import express, { NextFunction, Request, Response } from "express";
 import dotenv from "dotenv";
 import { generateWithFallback } from "./_gemini.js";
 import { admin } from "./_firebaseAdmin.js";
-import { getStatus, startSession, useSessionCall } from "./_sessions.js";
+import { completeSession, getStatus, startSession, useSessionCall } from "./_sessions.js";
 import { ApiError, clampConfig, isFeature, MAX_PROMPT_CHARS } from "./_rules.js";
 
 dotenv.config();
@@ -58,14 +58,27 @@ async function requireUser(req: AuthedRequest, res: Response, next: NextFunction
   next();
 }
 
-// Start a practice session: checks Pro (for Real-life Scenarios) and the daily limit,
-// then counts the session. Returns the id that every AI call in the session must carry.
+// Open a practice session: checks Pro (for Real-life Scenarios) and the daily limit.
+// Opening is free; /api/session/complete counts it. Returns the id every AI call must carry.
 app.post("/api/session/start", requireUser, async (req: AuthedRequest, res) => {
   try {
     const { feature } = req.body || {};
     if (!isFeature(feature)) throw new ApiError(400, "bad_request", "Unknown practice type.");
     const result = await startSession(req.uid!, feature);
     res.json(result);
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// Finish a practice session. This is when it uses one of today's sessions.
+app.post("/api/session/complete", requireUser, async (req: AuthedRequest, res) => {
+  try {
+    const { sessionId } = req.body || {};
+    if (typeof sessionId !== "string" || !/^[A-Za-z0-9]{10,40}$/.test(sessionId)) {
+      throw new ApiError(400, "session_required", "Unknown practice session.");
+    }
+    res.json(await completeSession(req.uid!, sessionId));
   } catch (error) {
     sendError(res, error);
   }

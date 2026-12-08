@@ -31,7 +31,7 @@ import { QuotaBar } from './components/QuotaBar';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ScoringGuide } from './components/ScoringGuide';
 import { quotaService } from './services/quotaService';
-import { AISession, callAI, onAILimit, authedFetch, LimitCode } from './lib/aiClient';
+import { AISession, callAI, completeAISession, onAILimit, authedFetch, LimitCode } from './lib/aiClient';
 
 // Parse JSON from a model response, tolerating ```json fences or extra text around it
 function parseAIJson(text: string | undefined): any {
@@ -215,7 +215,13 @@ export default function App() {
       }
     }
 
-    // The server counted this session when it started; refresh the display
+    // A session uses one of today's sessions only once it's finished with at least one answer
+    const answered = (sessionData?.messages || []).some((m: any) => m.role === 'user' && String(m.text || '').trim());
+    if (user && sessionData?.sessionId && answered) {
+      try {
+        await completeAISession(sessionData.sessionId);
+      } catch (e) { console.error('[Quota] complete error', e); }
+    }
     if (user) {
       try {
         const q = await quotaService.getUserQuota(user.uid);

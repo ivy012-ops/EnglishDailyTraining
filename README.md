@@ -59,8 +59,9 @@ Free users get 5 AI sessions per day (Impromptu Speech, Word Builder) with a vis
 Every AI call goes through the server, which:
 
 1. **Checks the Firebase sign-in** (`Authorization: Bearer <ID token>`) — no token, no AI.
-2. **Starts a session** (`POST /api/session/start`) — checks Pro status for Real-life Scenarios, checks and counts the daily limit in a Firestore transaction.
+2. **Opens a session** (`POST /api/session/start`) — checks Pro status for Real-life Scenarios and that the daily limit isn't used up. Opening is free (up to 3× the daily limit in openings per day).
 3. **Serves calls only inside that session** (`POST /api/ai/generate`) — the session must belong to the user, be under 1 hour old and under its call cap. The server picks the Gemini model and clamps output length.
+4. **Counts the session when it's finished** (`POST /api/session/complete`) — once per session, and only if the user gave at least one answer. Leaving early or regenerating a topic costs nothing.
 
 Quotas, Pro status and platform stats can only be written by the server (see `firestore.rules`).
 

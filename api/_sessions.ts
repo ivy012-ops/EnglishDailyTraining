@@ -1,6 +1,6 @@
 import { admin } from "./_firebaseAdmin.js";
 import {
-  decideCall, decideStart, isProActive, readLimits, todayUTC,
+  decideCall, decideComplete, decideStart, isProActive, readLimits, todayUTC,
   Entitlement, Feature, QuotaDoc, SessionDoc,
 } from "./_rules.js";
 
@@ -37,15 +37,9 @@ export async function startSession(uid: string, feature: Feature): Promise<Start
     return { decision, isPro };
   });
 
-  // Platform stats are best-effort and never block the user.
-  const stats: Record<string, unknown> = {};
-  if (result.decision.isNewUser) stats.totalUsers = FieldValue.increment(1);
-  if (result.decision.counted) {
-    stats.totalSessionsAllTime = FieldValue.increment(1);
-    stats.sessionsByDay = { [todayUTC(now)]: FieldValue.increment(1) };
-  }
-  if (Object.keys(stats).length) {
-    db.doc("_platform/stats").set(stats, { merge: true }).catch((e) => console.warn("stats update failed", e));
+  if (result.decision.isNewUser) {
+    db.doc("_platform/stats").set({ totalUsers: FieldValue.increment(1) }, { merge: true })
+      .catch((e: unknown) => console.warn("stats update failed", e));
   }
 
   return {
@@ -67,6 +61,46 @@ export async function useSessionCall(uid: string, sessionId: string): Promise<Fe
     tx.update(ref, { calls: FieldValue.increment(1) });
     return session!.feature;
   });
+}
+
+export interface CompleteResult {
+  counted: boolean;
+  remaining: number;
+}
+
+/** Mark a session finished. The first completion uses one of today's sessions; repeats do nothing. */
+export async function completeSession(uid: string, sessionId: string): Promise<CompleteResult> {
+  const { db, FieldValue } = await admin();
+  const now = Date.now();
+  const limits = readLimits(process.env);
+  const sessionRef = db.doc(`aiSessions/${sessionId}`);
+  const quotaRef = db.doc(`quotas/${uid}`);
+  const entRef = db.doc(`entitlements/${uid}`);
+
+  const decision = await db.runTransaction(async (tx: any) => {
+    const [sessionSnap, quotaSnap, entSnap] = await Promise.all([tx.get(sessionRef), tx.get(quotaRef), tx.get(entRef)]);
+    const d = decideComplete({
+      uid,
+      session: sessionSnap.exists ? (sessionSnap.data() as SessionDoc) : undefined,
+      existing: quotaSnap.exists ? (quotaSnap.data() as Partial<QuotaDoc>) : undefined,
+      isPro: isProActive(entSnap.data() as Entitlement | undefined, now),
+      limits,
+      now,
+    });
+    if (d.quota) {
+      tx.set(quotaRef, d.quota);
+      tx.update(sessionRef, { counted: true, completedAt: now });
+    }
+    return d;
+  });
+
+  if (decision.counted) {
+    db.doc("_platform/stats").set({
+      totalSessionsAllTime: FieldValue.increment(1),
+      sessionsByDay: { [todayUTC(now)]: FieldValue.increment(1) },
+    }, { merge: true }).catch((e: unknown) => console.warn("stats update failed", e));
+  }
+  return { counted: decision.counted, remaining: decision.remaining };
 }
 
 export interface Status {
