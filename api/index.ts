@@ -1,6 +1,7 @@
 import express from "express";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
+import { generateWithFallback } from "./_gemini.js";
 
 dotenv.config();
 
@@ -26,25 +27,8 @@ app.post("/api/ai/generate", async (req, res) => {
       });
     }
 
-    const ai = new GoogleGenAI({ apiKey });
-    
-    // Normalize contents to the format expected by @google/genai
-    let normalizedContents = contents;
-    if (typeof contents === 'string') {
-      normalizedContents = [{ role: 'user', parts: [{ text: contents }] }];
-    }
-
-    const modelToUse = model || "gemini-flash-latest";
-    console.log(`Using AI Model: ${modelToUse}`);
-
-    const response = await ai.models.generateContent({
-      model: modelToUse,
-      contents: normalizedContents,
-      config
-    });
-
-    // Return the text directly to simplify frontend parsing
-    res.json({ text: response.text });
+    const text = await generateWithFallback(apiKey, { model, contents, config });
+    res.json({ text });
   } catch (error: any) {
     console.error("AI Proxy Error:", error);
     res.status(error.status || 500).json({ 
