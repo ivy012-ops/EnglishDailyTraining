@@ -106,13 +106,14 @@ export default function App() {
         const profile = await getUserProfile(currentUser.uid);
         if (profile) {
           setUserProfile({
-            level: profile.level,
+            level: profile.level ?? null,
             sessionsCompleted: profile.sessionsCompleted || 0,
             averageLatency: profile.averageLatency || 0,
             fillerWordFrequency: profile.fillerWordFrequency || 0,
             sessionHistory: profile.sessionHistory || []
           });
-          setAppState('scenarios');
+          // No level saved yet: take the placement test first (stats are kept)
+          setAppState(profile.level ? 'scenarios' : 'onboarding');
         } else {
           setAppState('onboarding');
         }
@@ -120,8 +121,9 @@ export default function App() {
         // Fallback to local storage if not logged in
         const savedProfile = localStorage.getItem('userProfile');
         if (savedProfile) {
-          setUserProfile(JSON.parse(savedProfile));
-          setAppState('scenarios');
+          const local = JSON.parse(savedProfile);
+          setUserProfile(local);
+          setAppState(local?.level ? 'scenarios' : 'onboarding');
         } else {
           setAppState('onboarding');
         }
@@ -184,7 +186,7 @@ export default function App() {
       : Promise.resolve();
 
     // 2. Check for Level Up (only if not already C1)
-    if (sessionData?.sessionId && answered && userProfile.level !== 'C1') {
+    if (sessionData?.sessionId && answered && (userProfile.level === 'B1' || userProfile.level === 'B2')) {
       try {
         const prompt = `
           Analyze this English practice session. 
@@ -472,6 +474,7 @@ export default function App() {
               onLogout={handleLogout}
               user={user}
               onAdminDashboard={() => setAppState('admin')}
+              onTakePlacement={() => setAppState('onboarding')}
             />
           )}
           {appState === 'admin' && (
@@ -671,8 +674,10 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
           config: { responseMimeType: "application/json" }
         });
 
-        const result = JSON.parse(response.text || "{}");
-        setDetectedLevel(result.level);
+        const result = parseAIJson(response.text);
+        // Only accept a level the app supports; anything else falls back to B1
+        const level = String(result?.level || '').toUpperCase().trim();
+        setDetectedLevel(level === 'B2' ? 'B2' : 'B1');
         setStep('result');
       } catch (error) {
         console.error("Placement Error:", error);
@@ -1998,7 +2003,7 @@ Return ONLY this JSON:
     </div>
   );
 }
-function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboard }: { profile: UserProfile, onBack: () => void, onReset: () => void, onLogout: () => void, user: User | null, onAdminDashboard?: () => void, key?: string }) {
+function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboard, onTakePlacement }: { profile: UserProfile, onBack: () => void, onReset: () => void, onLogout: () => void, user: User | null, onAdminDashboard?: () => void, onTakePlacement?: () => void, key?: string }) {
   const [showConfirmReset, setShowConfirmReset] = useState(false);
   const [diagStatus, setDiagStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
   const [diagMessage, setDiagMessage] = useState("");
@@ -2093,7 +2098,16 @@ function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboa
           <div className="space-y-4">
             <div className="flex justify-between items-center py-3 border-b border-slate-50">
               <span className="text-slate-500 text-sm font-medium">Current Level</span>
-              <span className="font-black text-brand-600 uppercase tracking-widest text-xs bg-brand-50 px-3 py-1 rounded-full">{profile.level || 'Not Set'}</span>
+              {profile.level ? (
+                <span className="font-black text-brand-600 uppercase tracking-widest text-xs bg-brand-50 px-3 py-1 rounded-full">{profile.level}</span>
+              ) : (
+                <button
+                  onClick={onTakePlacement}
+                  className="font-black text-white uppercase tracking-widest text-xs bg-brand-600 hover:bg-brand-700 px-3 py-1 rounded-full transition-colors"
+                >
+                  Take placement test
+                </button>
+              )}
             </div>
             <div className="flex justify-between items-center py-3 border-b border-slate-50">
               <span className="text-slate-500 text-sm font-medium">Sessions Completed</span>
