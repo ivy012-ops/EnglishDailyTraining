@@ -47,8 +47,10 @@ async function callAI(params: { model?: string, contents: any, config?: any }, r
     }
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error || 'AI request failed');
+      const raw = await response.text();
+      let message = `AI request failed (${response.status})`;
+      try { message = JSON.parse(raw).error || message; } catch { /* non-JSON error page, e.g. a timeout */ }
+      throw new Error(message);
     }
     return response.json();
   } catch (error) {
@@ -60,6 +62,20 @@ async function callAI(params: { model?: string, contents: any, config?: any }, r
     throw error;
   }
 }
+
+// Parse JSON from a model response, tolerating ```json fences or extra text around it
+function parseAIJson(text: string | undefined): any {
+  const raw = (text || '').trim();
+  try { return JSON.parse(raw); } catch { /* fall through */ }
+  const unfenced = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  try { return JSON.parse(unfenced); } catch { /* fall through */ }
+  const start = unfenced.indexOf('{');
+  const end = unfenced.lastIndexOf('}');
+  if (start !== -1 && end > start) return JSON.parse(unfenced.slice(start, end + 1));
+  throw new Error('The AI returned an unreadable response.');
+}
+
+const FILLER_REGEX = /\b(um+|uh+|er+|ah+|hmm+|like|you know|i mean|kind of|sort of|basically|actually)\b/gi;
 
 // Types
 type AppState = 'onboarding' | 'scenarios' | 'conversation' | 'conversation-result' | 'dashboard' | 'daily-practice' | 'daily-vocab' | 'settings' | 'admin' | 'scoring-guide';
@@ -1415,10 +1431,16 @@ function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: Proficien
   const [isListening, setIsListening] = useState(false);
   const [userInput, setUserInput] = useState("");
   const [feedback, setFeedback] = useState<any>(null);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [spokenSeconds, setSpokenSeconds] = useState(0);
   const [refreshKey, setRefreshKey] = useState(0);
   
   const recognitionRef = useRef<any>(null);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
+  // Text from earlier mic sessions, so pausing and resuming doesn't erase the transcript
+  const committedTranscriptRef = useRef("");
+  const finishingRef = useRef(false);
+  const sessionRecordedRef = useRef(false);
 
   const generatePractice = async (forceAI = false) => {
     // Use local topic instantly unless user explicitly regenerates
@@ -1480,7 +1502,8 @@ function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: Proficien
         for (let i = 0; i < event.results.length; i++) {
           transcript += event.results[i][0].transcript;
         }
-        setUserInput(transcript);
+        const prefix = committedTranscriptRef.current;
+        setUserInput(prefix ? `${prefix} ${transcript.trim()}` : transcript.trim());
       };
 
       recognitionRef.current.onerror = (event: any) => {
@@ -1505,7 +1528,8 @@ function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: Proficien
       recognitionRef.current.stop();
     } else {
       try {
-        setUserInput("");
+        // Keep what was already said; new speech is appended after it
+        committedTranscriptRef.current = userInput.trim();
         recognitionRef.current.start();
         setIsListening(true);
         setTimerActive(true);
@@ -1516,28 +1540,43 @@ function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: Proficien
     }
   };
 
-  const handleFinish = async () => {
-    if (isListening) recognitionRef.current?.stop();
-    setTimerActive(false);
+  const analyzeSpeech = async (speech: string, secondsUsed: number) => {
     setIsProcessing(true);
-    setStep('feedback');
-    onComplete({ messages: [{ role: 'user', text: userInput }] });
+    setFeedback(null);
+    setFeedbackError(null);
 
     try {
-      const prompt = `Analyze this impromptu speech on the topic "${topic}".
-      User speech: "${userInput}"
-      
-      Provide IELTS-style feedback:
-      - overall_score: estimate (e.g. 6.5)
-      - fluency_tips: 2 tips for better flow
-      - improved_version: a more polished version of their speech
-      
-      Return JSON:
-      {
-        "overall_score": "...",
-        "fluency_tips": ["...", "..."],
-        "improved_version": "..."
-      }`;
+      const prompt = `You are an experienced IELTS Speaking examiner giving feedback to an English learner (current level: ${userLevel || 'unknown'}).
+The learner gave a ${secondsUsed}-second impromptu speech on the topic: "${topic}".
+Below is a speech-to-text transcript of exactly what they said. Analyse THIS transcript specifically. Do not give generic advice.
+
+TRANSCRIPT:
+"""${speech}"""
+
+Rules:
+- Base every comment on the transcript. Quote the learner's own words when pointing out strengths or mistakes.
+- The transcript comes from speech recognition, so ignore missing punctuation and capitalisation. Pronunciation cannot be judged from text, so do not score it.
+- Score with IELTS band descriptors (0-9, half bands allowed). A short or off-topic answer must score lower; do not inflate.
+- "corrections": up to 5 real grammar or word-choice errors from the transcript. If there are none, return an empty array.
+- "vocabulary_upgrades": up to 4 plain words or phrases they actually used, with more natural or precise alternatives.
+- "fluency_tips": 2-3 tips tied to specific things in this speech (e.g. repeated words, missing linking words, ideas not developed).
+- "improved_version": rewrite THEIR speech, keeping their ideas, at roughly one band higher. Do not add new arguments.
+
+Return ONLY this JSON:
+{
+  "overall_score": "6.0",
+  "criteria": {
+    "fluency_coherence": { "score": "6.0", "comment": "..." },
+    "lexical_resource": { "score": "6.0", "comment": "..." },
+    "grammatical_range": { "score": "6.0", "comment": "..." }
+  },
+  "summary": "2 sentences on how they did overall",
+  "strengths": ["...", "..."],
+  "corrections": [{ "original": "...", "corrected": "...", "explanation": "..." }],
+  "vocabulary_upgrades": [{ "original": "...", "better": "...", "note": "..." }],
+  "fluency_tips": ["...", "..."],
+  "improved_version": "..."
+}`;
 
       const response = await callAI({
         model: "gemini-flash-latest",
@@ -1545,18 +1584,81 @@ function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: Proficien
         config: { responseMimeType: "application/json" }
       });
 
-      setFeedback(JSON.parse(response.text || "{}"));
-    } catch (error) {
+      const data = parseAIJson(response.text);
+      if (!data || !data.overall_score) {
+        throw new Error('The AI response was missing a score.');
+      }
+      const result = {
+        ...data,
+        strengths: Array.isArray(data.strengths) ? data.strengths : [],
+        corrections: Array.isArray(data.corrections) ? data.corrections : [],
+        vocabulary_upgrades: Array.isArray(data.vocabulary_upgrades) ? data.vocabulary_upgrades : [],
+        fluency_tips: Array.isArray(data.fluency_tips) ? data.fluency_tips : [],
+      };
+      setFeedback(result);
+
+      // Record the session only after analysis finishes, so the level-up check
+      // doesn't hit the AI at the same moment (that caused rate-limit failures)
+      if (!sessionRecordedRef.current) {
+        sessionRecordedRef.current = true;
+        onComplete({
+          sessionType: 'impromptu',
+          topic,
+          messages: [{ role: 'user', text: speech, feedback: { score: String(result.overall_score) } }]
+        });
+      }
+    } catch (error: any) {
       console.error("Feedback Error:", error);
-      setFeedback({
-        overall_score: "6.0",
-        fluency_tips: ["Try to use more transition words", "Focus on maintaining a steady pace"],
-        improved_version: "Great effort! Keep practicing to improve your fluency and vocabulary."
-      });
+      setFeedbackError(error?.message || 'Something went wrong while analysing your speech.');
     } finally {
       setIsProcessing(false);
     }
   };
+
+  const handleFinish = async () => {
+    if (finishingRef.current) return; // timer and button can both fire
+    finishingRef.current = true;
+    if (isListening) recognitionRef.current?.stop();
+    setTimerActive(false);
+    const secondsUsed = 90 - timeLeft;
+    setSpokenSeconds(secondsUsed);
+    setStep('feedback');
+
+    const speech = userInput.trim();
+    const wordCount = speech ? speech.split(/\s+/).length : 0;
+    if (wordCount < 15) {
+      setFeedback(null);
+      setFeedbackError(
+        wordCount === 0
+          ? "We didn't pick up any speech. Check that your microphone is allowed, then try again."
+          : `We only caught ${wordCount} word${wordCount === 1 ? '' : 's'}, which isn't enough to analyse. Try to speak for at least 30 seconds.`
+      );
+      return;
+    }
+
+    await analyzeSpeech(speech, secondsUsed);
+  };
+
+  const restartPractice = () => {
+    finishingRef.current = false;
+    sessionRecordedRef.current = false;
+    committedTranscriptRef.current = "";
+    setUserInput("");
+    setFeedback(null);
+    setFeedbackError(null);
+    setTimeLeft(90);
+    setTimerActive(false);
+    setStep('practice');
+  };
+
+  const speechStats = (() => {
+    const text = userInput.trim();
+    const words = text ? text.split(/\s+/).length : 0;
+    const fillers = (text.match(FILLER_REGEX) || []).length;
+    // Too short a take gives a meaningless rate, so show a dash instead
+    const wpm: number | string = spokenSeconds >= 15 ? Math.round((words / spokenSeconds) * 60) : '—';
+    return { words, fillers, wpm };
+  })();
 
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -1588,7 +1690,7 @@ function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: Proficien
               <p className="text-slate-500">I'll give you a random topic and some new words to practice. You'll have 90 seconds to speak.</p>
             </div>
             <button 
-              onClick={generatePractice}
+              onClick={() => generatePractice()}
               disabled={isProcessing}
               className="w-full bg-indigo-600 text-white py-4 rounded-2xl font-bold shadow-lg shadow-indigo-100 hover:bg-indigo-700 transition-all flex items-center justify-center gap-2"
             >
@@ -1704,6 +1806,41 @@ function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: Proficien
                 <div className="w-12 h-12 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto" />
                 <p className="text-slate-500 font-medium">Analyzing your speech...</p>
               </div>
+            ) : feedbackError ? (
+              <div className="space-y-6 pt-8">
+                <div className="p-6 bg-red-50 border border-red-100 rounded-3xl flex gap-3">
+                  <AlertCircle size={22} className="text-red-500 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold text-red-700 mb-1">We couldn't analyse this speech</p>
+                    <p className="text-sm text-red-600">{feedbackError}</p>
+                  </div>
+                </div>
+                {userInput.trim() && (
+                  <div className="p-6 bg-slate-50 rounded-2xl border border-slate-200">
+                    <p className="text-[10px] text-slate-400 uppercase font-bold mb-2">What we heard</p>
+                    <p className="text-slate-600 italic">"{userInput.trim()}"</p>
+                  </div>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {speechStats.words >= 15 && (
+                    <button
+                      onClick={() => analyzeSpeech(userInput.trim(), spokenSeconds)}
+                      className="w-full bg-indigo-600 text-white py-4 rounded-2xl font-bold hover:bg-indigo-700 transition-all"
+                    >
+                      Retry Analysis
+                    </button>
+                  )}
+                  <button
+                    onClick={restartPractice}
+                    className="w-full bg-white border border-slate-200 text-slate-700 py-4 rounded-2xl font-bold hover:bg-slate-50 transition-all"
+                  >
+                    Speak Again
+                  </button>
+                </div>
+                <button onClick={onBack} className="w-full text-slate-400 hover:text-slate-600 py-2 text-sm font-bold">
+                  Back to Scenarios
+                </button>
+              </div>
             ) : feedback && (
               <motion.div 
                 initial={{ opacity: 0, y: 20 }}
@@ -1720,10 +1857,99 @@ function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: Proficien
                     <div className="text-6xl font-black mt-4 text-white">
                       {feedback.overall_score}
                     </div>
+                    {feedback.summary && (
+                      <p className="text-indigo-100 text-sm mt-4 max-w-md mx-auto leading-relaxed">{feedback.summary}</p>
+                    )}
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-6">
+                <div className="grid grid-cols-3 gap-3">
+                  {[
+                    { label: 'Words', value: speechStats.words },
+                    { label: 'Words / min', value: speechStats.wpm },
+                    { label: 'Filler words', value: speechStats.fillers },
+                  ].map(stat => (
+                    <div key={stat.label} className="p-4 bg-slate-50 rounded-2xl text-center">
+                      <div className="text-2xl font-black text-slate-900">{stat.value}</div>
+                      <div className="text-[10px] text-slate-400 uppercase font-bold mt-1">{stat.label}</div>
+                    </div>
+                  ))}
+                </div>
+
+                {feedback.criteria && (
+                  <div className="p-6 bg-white border border-slate-100 rounded-3xl shadow-sm space-y-4">
+                    <p className="text-[10px] text-indigo-600 uppercase font-bold">Band Breakdown</p>
+                    {[
+                      { key: 'fluency_coherence', label: 'Fluency & Coherence' },
+                      { key: 'lexical_resource', label: 'Vocabulary' },
+                      { key: 'grammatical_range', label: 'Grammar' },
+                    ].map(({ key, label }) => {
+                      const c = feedback.criteria[key];
+                      if (!c) return null;
+                      return (
+                        <div key={key} className="flex gap-4 items-start">
+                          <div className="w-12 h-12 bg-indigo-50 text-indigo-700 rounded-xl flex items-center justify-center font-black shrink-0">{c.score}</div>
+                          <div>
+                            <p className="font-bold text-sm text-slate-900">{label}</p>
+                            <p className="text-sm text-slate-600 leading-relaxed">{c.comment}</p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <p className="text-[11px] text-slate-400">Pronunciation isn't scored, because analysis is based on your transcript.</p>
+                  </div>
+                )}
+
+                <div className="p-6 bg-slate-50 rounded-3xl border border-slate-200">
+                  <p className="text-[10px] text-slate-400 uppercase font-bold mb-2">Your Speech</p>
+                  <p className="text-slate-600 italic leading-relaxed">"{userInput.trim()}"</p>
+                </div>
+
+                {feedback.strengths.length > 0 && (
+                  <div className="p-6 bg-emerald-50 rounded-3xl border border-emerald-100">
+                    <p className="text-[10px] text-emerald-600 uppercase font-bold mb-4">What You Did Well</p>
+                    <ul className="space-y-3">
+                      {feedback.strengths.map((item: string, i: number) => (
+                        <li key={i} className="text-sm text-slate-700 flex gap-2">
+                          <CheckCircle size={16} className="text-emerald-500 shrink-0 mt-0.5" /> {item}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {feedback.corrections.length > 0 && (
+                  <div className="p-6 bg-white border border-slate-100 rounded-3xl shadow-sm">
+                    <p className="text-[10px] text-red-500 uppercase font-bold mb-4">Corrections</p>
+                    <div className="space-y-4">
+                      {feedback.corrections.map((c: any, i: number) => (
+                        <div key={i} className="space-y-1">
+                          <p className="text-sm text-red-500 line-through">{c.original}</p>
+                          <p className="text-sm text-emerald-700 font-bold">{c.corrected}</p>
+                          {c.explanation && <p className="text-xs text-slate-500">{c.explanation}</p>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {feedback.vocabulary_upgrades.length > 0 && (
+                  <div className="p-6 bg-white border border-slate-100 rounded-3xl shadow-sm">
+                    <p className="text-[10px] text-indigo-600 uppercase font-bold mb-4">Vocabulary Upgrades</p>
+                    <div className="space-y-3">
+                      {feedback.vocabulary_upgrades.map((v: any, i: number) => (
+                        <div key={i} className="text-sm">
+                          <span className="text-slate-500">{v.original}</span>
+                          <span className="text-slate-300 mx-2">→</span>
+                          <span className="font-bold text-indigo-700">{v.better}</span>
+                          {v.note && <p className="text-xs text-slate-500 mt-0.5">{v.note}</p>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {feedback.fluency_tips.length > 0 && (
                   <div className="p-6 bg-amber-50 rounded-3xl border border-amber-100">
                     <p className="text-[10px] text-amber-600 uppercase font-bold mb-4">Fluency Tips</p>
                     <ul className="space-y-3">
@@ -1734,19 +1960,29 @@ function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: Proficien
                       ))}
                     </ul>
                   </div>
-                </div>
+                )}
 
-                <div className="p-8 bg-white border border-slate-100 rounded-[2rem] shadow-sm">
-                  <p className="text-[10px] text-indigo-600 uppercase font-bold mb-4">Polished Version</p>
-                  <p className="text-slate-700 leading-relaxed italic">"{feedback.improved_version}"</p>
-                </div>
+                {feedback.improved_version && (
+                  <div className="p-8 bg-white border border-slate-100 rounded-[2rem] shadow-sm">
+                    <p className="text-[10px] text-indigo-600 uppercase font-bold mb-4">Polished Version of Your Speech</p>
+                    <p className="text-slate-700 leading-relaxed italic">"{feedback.improved_version}"</p>
+                  </div>
+                )}
 
-                <button 
-                  onClick={onBack}
-                  className="w-full bg-slate-900 text-white py-4 rounded-2xl font-bold hover:bg-slate-800 transition-all"
-                >
-                  Back to Scenarios
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    onClick={restartPractice}
+                    className="w-full bg-white border border-slate-200 text-slate-700 py-4 rounded-2xl font-bold hover:bg-slate-50 transition-all"
+                  >
+                    Try This Topic Again
+                  </button>
+                  <button 
+                    onClick={onBack}
+                    className="w-full bg-slate-900 text-white py-4 rounded-2xl font-bold hover:bg-slate-800 transition-all"
+                  >
+                    Back to Scenarios
+                  </button>
+                </div>
               </motion.div>
             )}
           </div>
