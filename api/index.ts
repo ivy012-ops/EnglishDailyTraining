@@ -1,7 +1,7 @@
 import express, { NextFunction, Request, Response } from "express";
 import dotenv from "dotenv";
 import { generateWithFallback } from "./_gemini.js";
-import { adminAuth } from "./_firebaseAdmin.js";
+import { admin } from "./_firebaseAdmin.js";
 import { getStatus, startSession, useSessionCall } from "./_sessions.js";
 import { ApiError, clampConfig, isFeature, MAX_PROMPT_CHARS } from "./_rules.js";
 
@@ -25,6 +25,7 @@ function geminiKey(): string {
 
 function sendError(res: Response, error: any) {
   if (error instanceof ApiError) {
+    if (error.status >= 500) console.error(`API ${error.code}: ${error.message}`);
     return res.status(error.status).json({ error: error.message, code: error.code });
   }
   const status = typeof error?.status === "number" ? error.status : 500;
@@ -41,14 +42,20 @@ async function requireUser(req: AuthedRequest, res: Response, next: NextFunction
   const header = req.headers.authorization || "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : "";
   if (!token) return sendError(res, new ApiError(401, "sign_in_required", "Please sign in to use AI practice."));
+  let auth;
   try {
-    const decoded = await adminAuth().verifyIdToken(token);
+    ({ auth } = await admin());
+  } catch (error) {
+    return sendError(res, error);
+  }
+  try {
+    const decoded = await auth.verifyIdToken(token);
     req.uid = decoded.uid;
     req.email = decoded.email?.toLowerCase();
-    next();
   } catch {
-    sendError(res, new ApiError(401, "invalid_token", "Your sign-in has expired. Please sign in again."));
+    return sendError(res, new ApiError(401, "invalid_token", "Your sign-in has expired. Please sign in again."));
   }
+  next();
 }
 
 // Start a practice session: checks Pro (for Real-life Scenarios) and the daily limit,

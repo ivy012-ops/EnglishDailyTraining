@@ -1,5 +1,4 @@
-import { FieldValue } from "firebase-admin/firestore";
-import { adminDb } from "./_firebaseAdmin.js";
+import { admin } from "./_firebaseAdmin.js";
 import {
   decideCall, decideStart, isProActive, readLimits, todayUTC,
   Entitlement, Feature, QuotaDoc, SessionDoc,
@@ -14,14 +13,14 @@ export interface StartResult {
 
 /** Atomically check Pro + daily limit, count the session, and create the session record. */
 export async function startSession(uid: string, feature: Feature): Promise<StartResult> {
-  const db = adminDb();
+  const { db, FieldValue } = await admin();
   const now = Date.now();
   const limits = readLimits(process.env);
   const quotaRef = db.doc(`quotas/${uid}`);
   const entRef = db.doc(`entitlements/${uid}`);
   const sessionRef = db.collection("aiSessions").doc();
 
-  const result = await db.runTransaction(async (tx) => {
+  const result = await db.runTransaction(async (tx: any) => {
     const [quotaSnap, entSnap] = await Promise.all([tx.get(quotaRef), tx.get(entRef)]);
     const isPro = isProActive(entSnap.data() as Entitlement | undefined, now);
     const decision = decideStart({
@@ -59,9 +58,9 @@ export async function startSession(uid: string, feature: Feature): Promise<Start
 
 /** Atomically check the session belongs to the user and has calls left, then count one call. */
 export async function useSessionCall(uid: string, sessionId: string): Promise<Feature> {
-  const db = adminDb();
+  const { db, FieldValue } = await admin();
   const ref = db.doc(`aiSessions/${sessionId}`);
-  return db.runTransaction(async (tx) => {
+  return db.runTransaction(async (tx: any) => {
     const snap = await tx.get(ref);
     const session = snap.exists ? (snap.data() as SessionDoc) : undefined;
     decideCall(session, uid, Date.now());
@@ -79,7 +78,7 @@ export interface Status {
 
 /** Plan and today's usage for display. Read-only. */
 export async function getStatus(uid: string): Promise<Status> {
-  const db = adminDb();
+  const { db } = await admin();
   const now = Date.now();
   const limits = readLimits(process.env);
   const [quotaSnap, entSnap] = await Promise.all([
