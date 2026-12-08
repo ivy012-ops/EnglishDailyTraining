@@ -24,10 +24,10 @@ function InfoTooltip() {
         <div className="qb-info__popup" role="tooltip">
           <p className="qb-info__title">How sessions work</p>
           <ul className="qb-info__list">
-            <li>✅ 1 session deducted when you <strong>complete</strong> a session</li>
-            <li>✅ Counts for: AI Conversation, Impromptu Speech, Word Builder</li>
-            <li>🔁 <strong>Regenerating a topic</strong> also uses 1 session</li>
-            <li>🚫 Going back early = <strong>no deduction</strong></li>
+            <li>✅ 1 session used when the AI first responds in Impromptu Speech or Word Builder</li>
+            <li>⭐ Real-life Scenarios are a <strong>Pro</strong> feature</li>
+            <li>🔁 Regenerating a topic inside a session is free</li>
+            <li>🚫 Leaving before the AI responds = <strong>no deduction</strong></li>
             <li>🔄 Resets daily at <strong>midnight UTC</strong></li>
           </ul>
         </div>
