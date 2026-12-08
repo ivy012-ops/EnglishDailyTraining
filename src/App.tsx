@@ -143,17 +143,27 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  const handleOnboardingComplete = async (level: ProficiencyLevel) => {
+  // Save the placement result as soon as it's known. The latest test always wins,
+  // so retaking the test replaces the old level.
+  const saveLevel = async (level: ProficiencyLevel) => {
+    if (!level) return;
     const newProfile = { ...userProfile, level };
     setUserProfile(newProfile);
-    
-    if (user) {
-      await saveUserProfile(user.uid, newProfile);
-    } else {
-      localStorage.setItem('userProfile', JSON.stringify(newProfile));
-    }
+    try {
+      if (user) {
+        await saveUserProfile(user.uid, newProfile);
+      } else {
+        localStorage.setItem('userProfile', JSON.stringify(newProfile));
+      }
+    } catch (e) { console.error('[Profile] level save error', e); }
+  };
+
+  const handleOnboardingComplete = async (level: ProficiencyLevel) => {
+    await saveLevel(level);
     setAppState('scenarios');
   };
+
+  const startPlacementTest = () => setAppState('onboarding');
 
   const handleSessionComplete = async (sessionData?: any) => {
     // 1. Update stats
@@ -308,8 +318,8 @@ export default function App() {
       {user && (
         <nav className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 px-6 py-3 flex justify-around items-center z-50 md:top-0 md:bottom-auto md:flex-col md:gap-6 md:pt-8 md:w-20 md:h-screen md:border-r md:border-t-0 md:justify-start">
           <NavIcon 
-            active={appState === 'scenarios'} 
-            onClick={() => setAppState('scenarios')} 
+            active={appState === 'scenarios' || (appState === 'onboarding' && !userProfile.level)} 
+            onClick={() => setAppState(userProfile.level ? 'scenarios' : 'onboarding')} 
             icon={<BookOpen size={24} />} 
             label="Practice" 
           />
@@ -374,6 +384,9 @@ export default function App() {
             <Onboarding 
               key="onboarding" 
               onComplete={handleOnboardingComplete} 
+              onLevelDetected={saveLevel}
+              onCancel={userProfile.level ? () => setAppState('scenarios') : undefined}
+              currentLevel={userProfile.level}
               onLogin={handleLogin} 
               user={user} 
               error={authError}
@@ -386,6 +399,7 @@ export default function App() {
               userId={user?.uid ?? null}
               quotaRemaining={quotaRemaining}
               isPro={isPro}
+              onRetakeTest={startPlacementTest}
               onSelect={async (id) => {
                 if (!user) { await handleLogin(); return; }
                 if (!isPro) { setShowProModal(true); return; }
@@ -474,7 +488,7 @@ export default function App() {
               onLogout={handleLogout}
               user={user}
               onAdminDashboard={() => setAppState('admin')}
-              onTakePlacement={() => setAppState('onboarding')}
+              onTakePlacement={startPlacementTest}
             />
           )}
           {appState === 'admin' && (
@@ -569,7 +583,7 @@ IELTS Speaking Assessment Criteria:
 4. Pronunciation: Clarity of speech and use of phonological features.
 `;
 
-function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: ProficiencyLevel) => void, onLogin: () => void, user: User | null, error?: string | null, key?: string }) {
+function Onboarding({ onComplete, onLevelDetected, onCancel, currentLevel, onLogin, user, error }: { onComplete: (level: ProficiencyLevel) => void, onLevelDetected?: (level: ProficiencyLevel) => void, onCancel?: () => void, currentLevel?: ProficiencyLevel, onLogin: () => void, user: User | null, error?: string | null, key?: string }) {
   const aiRef = useRef(new AISession('placement'));
   const [step, setStep] = useState<'welcome' | 'testing' | 'result'>('welcome');
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
@@ -578,6 +592,16 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
   const [isProcessing, setIsProcessing] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [detectedLevel, setDetectedLevel] = useState<ProficiencyLevel>(null);
+  const savedResultRef = useRef(false);
+  const [placementError, setPlacementError] = useState<string | null>(null);
+
+  // Save the result the moment the test finishes, even if the user leaves this screen
+  useEffect(() => {
+    if (step === 'result' && detectedLevel && !savedResultRef.current) {
+      savedResultRef.current = true;
+      onLevelDetected?.(detectedLevel);
+    }
+  }, [step, detectedLevel]);
   const recognitionRef = useRef<any>(null);
 
   useEffect(() => {
@@ -679,10 +703,19 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
         const level = String(result?.level || '').toUpperCase().trim();
         setDetectedLevel(level === 'B2' ? 'B2' : 'B1');
         setStep('result');
-      } catch (error) {
+      } catch (error: any) {
         console.error("Placement Error:", error);
-        setDetectedLevel('B1');
-        setStep('result');
+        if (currentLevel || error?.code) {
+          // A retake (or a refused request, e.g. the daily test limit) must not overwrite the level
+          setPlacementError(error?.message || "We couldn't score your answers. Your level wasn't changed — please try again.");
+          setStep('welcome');
+          setCurrentQuestionIndex(0);
+          setResponses([]);
+          setUserInput("");
+        } else {
+          setDetectedLevel('B1');
+          setStep('result');
+        }
       } finally {
         setIsProcessing(false);
       }
@@ -703,15 +736,35 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
               <Mic size={36} />
             </div>
             <h1 className="text-4xl font-display font-black tracking-tight mb-4 text-slate-900">IELTS Speaking Check</h1>
-            <p className="text-slate-500 text-lg mb-12 leading-relaxed">Let's find your starting point. Answer 3 quick questions to get your IELTS-based level.</p>
+            <p className="text-slate-500 text-lg mb-12 leading-relaxed">
+              {currentLevel
+                ? <>Your current level is <strong className="text-slate-900">{currentLevel}</strong>. Retake the 3 questions to update it — your newest result replaces the old one.</>
+                : "Let's find your starting point. Answer 3 quick questions to get your IELTS-based level."}
+            </p>
             
             <div className="flex flex-col gap-4 max-w-xs mx-auto">
               <button 
-                onClick={() => (user ? setStep('testing') : onLogin())}
+                onClick={() => { setPlacementError(null); if (user) setStep('testing'); else onLogin(); }}
                 className="w-full bg-brand-600 text-white px-10 py-4 rounded-2xl font-bold shadow-xl shadow-brand-100 hover:bg-brand-700 hover:scale-105 transition-all flex items-center justify-center gap-2"
               >
-                {user ? 'Start Assessment' : 'Sign in to Start'} <ChevronRight size={20} />
+                {user ? (currentLevel ? 'Retake Assessment' : 'Start Assessment') : 'Sign in to Start'} <ChevronRight size={20} />
               </button>
+
+              {placementError && (
+                <div className="p-4 bg-amber-50 border border-amber-100 rounded-2xl flex items-start gap-3 text-left">
+                  <AlertCircle size={16} className="text-amber-600 mt-0.5 shrink-0" />
+                  <p className="text-sm text-amber-800">{placementError}</p>
+                </div>
+              )}
+
+              {onCancel && (
+                <button
+                  onClick={onCancel}
+                  className="w-full text-slate-500 hover:text-slate-900 px-10 py-3 rounded-2xl font-bold transition-colors"
+                >
+                  Keep my current level
+                </button>
+              )}
 
 
               {error && (
@@ -799,7 +852,7 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
   );
 }
 
-function ScenarioSelection({ userLevel, userId, quotaRemaining, isPro, onSelect, onDailyPractice, onDailyVocab, onReset, onSettings }: { userLevel: ProficiencyLevel, userId: string | null, quotaRemaining: number, isPro: boolean, onSelect: (id: string) => void, onDailyPractice: () => void, onDailyVocab: () => void, onReset: () => void, onSettings: () => void, key?: string }) {
+function ScenarioSelection({ userLevel, userId, quotaRemaining, isPro, onSelect, onDailyPractice, onDailyVocab, onReset, onSettings, onRetakeTest }: { userLevel: ProficiencyLevel, userId: string | null, quotaRemaining: number, isPro: boolean, onRetakeTest?: () => void, onSelect: (id: string) => void, onDailyPractice: () => void, onDailyVocab: () => void, onReset: () => void, onSettings: () => void, key?: string }) {
   const scenarios = [
     { id: 'meeting', title: 'Work Meeting', icon: <MessageSquare />, description: 'Discuss project updates with your team.', level: 'B2' },
     { id: 'interview', title: 'Job Interview', icon: <Award />, description: 'Practice answering common interview questions.', level: 'B2' },
@@ -821,6 +874,14 @@ function ScenarioSelection({ userLevel, userId, quotaRemaining, isPro, onSelect,
         <div>
           <div className="flex items-center gap-2 text-brand-600 font-black text-[10px] uppercase tracking-[0.2em] mb-3">
             <TrendingUp size={14} /> Level {userLevel}
+            {onRetakeTest && (
+              <button
+                onClick={onRetakeTest}
+                className="ml-2 text-slate-400 hover:text-brand-600 underline underline-offset-2 normal-case tracking-normal font-bold transition-colors"
+              >
+                Retake level test
+              </button>
+            )}
           </div>
           <h1 className="text-5xl font-display font-black tracking-tighter text-slate-900">Practice Hub</h1>
           <p className="text-slate-500 mt-2 text-lg">Master real-life English situations.</p>
@@ -2099,7 +2160,14 @@ function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboa
             <div className="flex justify-between items-center py-3 border-b border-slate-50">
               <span className="text-slate-500 text-sm font-medium">Current Level</span>
               {profile.level ? (
-                <span className="font-black text-brand-600 uppercase tracking-widest text-xs bg-brand-50 px-3 py-1 rounded-full">{profile.level}</span>
+                <span className="flex items-center gap-3">
+                  {onTakePlacement && (
+                    <button onClick={onTakePlacement} className="text-xs font-bold text-slate-400 hover:text-brand-600 underline underline-offset-2 transition-colors">
+                      Retake test
+                    </button>
+                  )}
+                  <span className="font-black text-brand-600 uppercase tracking-widest text-xs bg-brand-50 px-3 py-1 rounded-full">{profile.level}</span>
+                </span>
               ) : (
                 <button
                   onClick={onTakePlacement}
