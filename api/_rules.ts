@@ -147,8 +147,9 @@ export function decideStart(args: {
   isPro: boolean;
   limits: Limits;
   now: number;
+  isAdmin?: boolean; // admins can retake the placement test without the daily cap
 }): StartDecision {
-  const { uid, feature, existing, isPro, limits, now } = args;
+  const { uid, feature, existing, isPro, limits, now, isAdmin } = args;
 
   if (PRO_ONLY.has(feature) && !isPro) {
     throw new ApiError(402, "pro_required", "Real-life Scenarios are part of SpeakFlow Pro.");
@@ -158,7 +159,7 @@ export function decideStart(args: {
   const remaining = Math.max(0, base.limit - base.used);
 
   if (feature === "placement") {
-    if (base.placementUsed >= PLACEMENT_PER_DAY) {
+    if (!isAdmin && base.placementUsed >= PLACEMENT_PER_DAY) {
       throw new ApiError(429, "placement_limit", "You've taken the placement test 3 times today. Your level wasn't changed — try again tomorrow.");
     }
     return { quota: { ...base, placementUsed: base.placementUsed + 1 }, isNewUser: !existing, remaining };

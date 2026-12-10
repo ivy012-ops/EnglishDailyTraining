@@ -49,7 +49,11 @@ const FILLER_REGEX = /\b(um+|uh+|er+|ah+|hmm+|like|you know|i mean|kind of|sort 
 
 // Types
 type AppState = 'onboarding' | 'scenarios' | 'conversation' | 'conversation-result' | 'dashboard' | 'daily-practice' | 'daily-vocab' | 'settings' | 'admin' | 'scoring-guide';
-type ProficiencyLevel = 'B1' | 'B2' | 'C1' | null;
+type ProficiencyLevel = 'A2' | 'B1' | 'B2' | 'C1' | 'C2' | null;
+
+const LEVELS = ['A2', 'B1', 'B2', 'C1', 'C2'] as const;
+// Next level for the automatic level-up check; C2 is the top
+const NEXT_LEVEL: Record<string, ProficiencyLevel> = { A2: 'B1', B1: 'B2', B2: 'C1', C1: 'C2' };
 
 interface SessionRecord {
   date: string;
@@ -191,8 +195,9 @@ export default function App() {
       ? completeAISession(sessionData.sessionId).catch(e => { console.error('[Quota] complete error', e); })
       : Promise.resolve();
 
-    // 2. Check for Level Up (only if not already C1)
-    if (sessionData?.sessionId && answered && (userProfile.level === 'B1' || userProfile.level === 'B2')) {
+    // 2. Check for Level Up (only from a real level below the top, C2)
+    const nextLevel = userProfile.level ? NEXT_LEVEL[userProfile.level] : null;
+    if (sessionData?.sessionId && answered && nextLevel) {
       try {
         const prompt = `
           Analyze this English practice session. 
@@ -201,7 +206,7 @@ export default function App() {
           Learner's answers:
           ${sessionData.messages.filter((m: any) => m.role === 'user').map((m: any, i: number) => `${i + 1}. ${m.text}`).join('\n')}
           
-          Criteria for Level Up to ${userProfile.level === 'B1' ? 'B2' : 'C1'}:
+          Criteria for Level Up to ${nextLevel}:
           1. Use of precise vocabulary (not just basic words).
           2. Use of complex connectors (However, Consequently, etc.).
           3. Ability to elaborate with reasons and examples.
@@ -221,7 +226,6 @@ export default function App() {
 
         const result = parseAIJson(response.text);
         if (result.shouldPromote) {
-          const nextLevel: ProficiencyLevel = userProfile.level === 'B1' ? 'B2' : 'C1';
           setShowLevelUp({ from: userProfile.level, to: nextLevel });
           updatedProfile.level = nextLevel;
         }
@@ -611,6 +615,7 @@ function Onboarding({ onComplete, onLevelDetected, onCancel, currentLevel, onLog
   const [isProcessing, setIsProcessing] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [detectedLevel, setDetectedLevel] = useState<ProficiencyLevel>(null);
+  const [levelReason, setLevelReason] = useState<string | null>(null);
   const savedResultRef = useRef(false);
   const [placementError, setPlacementError] = useState<string | null>(null);
 
@@ -700,14 +705,20 @@ function Onboarding({ onComplete, onLevelDetected, onCancel, currentLevel, onLog
           Responses:
           ${newResponses.map((r, i) => `Q${i+1}: ${r}`).join('\n')}
           
-          Map the IELTS performance to CEFR levels:
-          - B1: Roughly IELTS 4.0 - 5.0
-          - B2: Roughly IELTS 5.5 - 6.5
+          First estimate an IELTS Speaking band (0-9, in 0.5 steps) from the four criteria,
+          then map it to a CEFR level:
+          - A2: IELTS 3.0 - 3.5 (short, simple sentences; frequent basic errors; limited vocabulary)
+          - B1: IELTS 4.0 - 5.0 (can talk about familiar topics; noticeable errors; limited range)
+          - B2: IELTS 5.5 - 6.5 (extended answers; good range with some errors; generally clear)
+          - C1: IELTS 7.0 - 8.0 (flexible, precise and idiomatic; complex grammar with only occasional slips)
+          - C2: IELTS 8.5 - 9.0 (near-native; sophisticated, nuanced language with virtually no errors)
+          Judge only what the responses show. Do not default to the middle; use the full range.
           
           Return ONLY a JSON object:
           {
-            "level": "B1" | "B2",
-            "reason": "Short explanation based on IELTS criteria."
+            "ielts": number,
+            "level": "A2" | "B1" | "B2" | "C1" | "C2",
+            "reason": "One or two sentences on what placed them at this level, based on the IELTS criteria."
           }
         `;
 
@@ -720,7 +731,8 @@ function Onboarding({ onComplete, onLevelDetected, onCancel, currentLevel, onLog
         const result = parseAIJson(response.text);
         // Only accept a level the app supports; anything else falls back to B1
         const level = String(result?.level || '').toUpperCase().trim();
-        setDetectedLevel(level === 'B2' ? 'B2' : 'B1');
+        setDetectedLevel((LEVELS as readonly string[]).includes(level) ? level as ProficiencyLevel : 'B1');
+        setLevelReason(typeof result?.reason === 'string' ? result.reason : null);
         setStep('result');
       } catch (error: any) {
         console.error("Placement Error:", error);
@@ -854,7 +866,12 @@ function Onboarding({ onComplete, onLevelDetected, onCancel, currentLevel, onLog
             </div>
             <h1 className="text-4xl font-display font-black tracking-tight mb-4 text-slate-900">Assessment Complete!</h1>
             <p className="text-slate-500 text-lg mb-2">Your current IELTS-based level is:</p>
-            <div className="text-7xl font-display font-black text-brand-600 mb-8">{detectedLevel}</div>
+            <div className="text-7xl font-display font-black text-brand-600 mb-6">{detectedLevel}</div>
+            {levelReason && (
+              <p className="text-slate-600 text-sm mb-6 max-w-md mx-auto leading-relaxed bg-slate-50 border border-slate-100 rounded-2xl px-5 py-4">
+                {levelReason}
+              </p>
+            )}
             <p className="text-slate-500 mb-12 max-w-md mx-auto leading-relaxed">
               Great job! We've tailored your practice sessions to match your <strong>{detectedLevel}</strong> proficiency level.
             </p>

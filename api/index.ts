@@ -64,7 +64,8 @@ app.post("/api/session/start", requireUser, async (req: AuthedRequest, res) => {
   try {
     const { feature } = req.body || {};
     if (!isFeature(feature)) throw new ApiError(400, "bad_request", "Unknown practice type.");
-    const result = await startSession(req.uid!, feature);
+    const isAdmin = !!req.email && ADMIN_EMAILS.includes(req.email);
+    const result = await startSession(req.uid!, feature, { isAdmin });
     res.json(result);
   } catch (error) {
     sendError(res, error);

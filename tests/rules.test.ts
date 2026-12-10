@@ -104,6 +104,7 @@ test("placement is free but capped per day, even when sessions are used up", () 
   assert.equal(d.quota.placementUsed, 1);
   const capped = { placementDate: TODAY, placementUsed: PLACEMENT_PER_DAY };
   assert.equal(code(() => decideStart({ uid: "u", feature: "placement", existing: capped, isPro: false, limits, now: NOW })), "placement_limit");
+  assert.equal(code(() => decideStart({ uid: "u", feature: "placement", existing: capped, isPro: false, limits, now: NOW, isAdmin: true })), "ok");
   const yesterday = { placementDate: "2026-12-07", placementUsed: PLACEMENT_PER_DAY };
   assert.equal(code(() => decideStart({ uid: "u", feature: "placement", existing: yesterday, isPro: false, limits, now: NOW })), "ok");
 });

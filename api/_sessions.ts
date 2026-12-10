@@ -13,7 +13,7 @@ export interface StartResult {
 }
 
 /** Atomically check Pro + daily limit, count the session, and create the session record. */
-export async function startSession(uid: string, feature: Feature): Promise<StartResult> {
+export async function startSession(uid: string, feature: Feature, opts: { isAdmin?: boolean } = {}): Promise<StartResult> {
   const { db, FieldValue } = await admin();
   const now = Date.now();
   const limits = readLimits(process.env);
@@ -31,6 +31,7 @@ export async function startSession(uid: string, feature: Feature): Promise<Start
       isPro,
       limits,
       now,
+      isAdmin: opts.isAdmin,
     });
     tx.set(quotaRef, decision.quota);
     const session: SessionDoc = { uid, feature, createdAt: now, calls: 0 };
