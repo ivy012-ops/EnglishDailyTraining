@@ -21,7 +21,8 @@ import {
   Activity,
   CheckCircle,
   AlertCircle,
-  Star
+  Star,
+  Lock
 } from 'lucide-react';
 import { FALLBACK_SCENARIOS, FALLBACK_TOPICS, FALLBACK_VOCAB } from './data/fallbacks';
 import { auth, signInWithGoogle, logout, saveUserProfile, getUserProfile, saveSession } from './firebase';
@@ -29,39 +30,8 @@ import { onAuthStateChanged, User } from 'firebase/auth';
 import { QuotaBar } from './components/QuotaBar';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ScoringGuide } from './components/ScoringGuide';
-import { quotaService } from './services/quotaService';
-
-// AI Proxy Helper with Retry Logic
-async function callAI(params: { model?: string, contents: any, config?: any }, retries = 2, delay = 2000) {
-  try {
-    const response = await fetch('/api/ai/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params)
-    });
-
-    if (response.status === 429 && retries > 0) {
-      console.warn(`Rate limited. Retrying in ${delay}ms... (${retries} retries left)`);
-      await new Promise(resolve => setTimeout(resolve, delay));
-      return callAI(params, retries - 1, delay * 2);
-    }
-
-    if (!response.ok) {
-      const raw = await response.text();
-      let message = `AI request failed (${response.status})`;
-      try { message = JSON.parse(raw).error || message; } catch { /* non-JSON error page, e.g. a timeout */ }
-      throw new Error(message);
-    }
-    return response.json();
-  } catch (error) {
-    if (retries > 0) {
-      console.warn(`Request failed. Retrying in ${delay}ms... (${retries} retries left)`);
-      await new Promise(resolve => setTimeout(resolve, delay));
-      return callAI(params, retries - 1, delay * 2);
-    }
-    throw error;
-  }
-}
+import { quotaService, QuotaStatus } from './services/quotaService';
+import { AISession, callAI, completeAISession, onAILimit, authedFetch, LimitCode } from './lib/aiClient';
 
 // Parse JSON from a model response, tolerating ```json fences or extra text around it
 function parseAIJson(text: string | undefined): any {
@@ -79,7 +49,11 @@ const FILLER_REGEX = /\b(um+|uh+|er+|ah+|hmm+|like|you know|i mean|kind of|sort 
 
 // Types
 type AppState = 'onboarding' | 'scenarios' | 'conversation' | 'conversation-result' | 'dashboard' | 'daily-practice' | 'daily-vocab' | 'settings' | 'admin' | 'scoring-guide';
-type ProficiencyLevel = 'B1' | 'B2' | 'C1' | null;
+type ProficiencyLevel = 'A2' | 'B1' | 'B2' | 'C1' | 'C2' | null;
+
+const LEVELS = ['A2', 'B1', 'B2', 'C1', 'C2'] as const;
+// Next level for the automatic level-up check; C2 is the top
+const NEXT_LEVEL: Record<string, ProficiencyLevel> = { A2: 'B1', B1: 'B2', B2: 'C1', C1: 'C2' };
 
 interface SessionRecord {
   date: string;
@@ -109,6 +83,16 @@ export default function App() {
   // Quota state
   const [quotaRemaining, setQuotaRemaining] = React.useState<number>(5);
   const [showQuotaModal, setShowQuotaModal] = React.useState(false);
+  const [showProModal, setShowProModal] = React.useState(false);
+  const [isPro, setIsPro] = React.useState(false);
+  const [quotaStatus, setQuotaStatus] = React.useState<QuotaStatus | null>(null);
+
+  // The server refuses AI calls it shouldn't serve; show the matching message.
+  useEffect(() => onAILimit((code: LimitCode) => {
+    if (code === 'pro_required') setShowProModal(true);
+    else if (code === 'daily_limit') setShowQuotaModal(true);
+    else if (code === 'sign_in_required') setAuthError('Please sign in again to keep practicing.');
+  }), []);
 
   const [userProfile, setUserProfile] = useState<UserProfile>({
     level: null,
@@ -127,13 +111,14 @@ export default function App() {
         const profile = await getUserProfile(currentUser.uid);
         if (profile) {
           setUserProfile({
-            level: profile.level,
+            level: profile.level ?? null,
             sessionsCompleted: profile.sessionsCompleted || 0,
             averageLatency: profile.averageLatency || 0,
             fillerWordFrequency: profile.fillerWordFrequency || 0,
             sessionHistory: profile.sessionHistory || []
           });
-          setAppState('scenarios');
+          // No level saved yet: take the placement test first (stats are kept)
+          setAppState(profile.level ? 'scenarios' : 'onboarding');
         } else {
           setAppState('onboarding');
         }
@@ -141,37 +126,44 @@ export default function App() {
         // Fallback to local storage if not logged in
         const savedProfile = localStorage.getItem('userProfile');
         if (savedProfile) {
-          setUserProfile(JSON.parse(savedProfile));
-          setAppState('scenarios');
+          const local = JSON.parse(savedProfile);
+          setUserProfile(local);
+          setAppState(local?.level ? 'scenarios' : 'onboarding');
         } else {
           setAppState('onboarding');
         }
       }
-      // Load quota
-      if (currentUser) {
-        try {
-          const q = await quotaService.getUserQuota(currentUser.uid);
-          if (q) {
-            setQuotaRemaining(Math.max(0, q.dailyLimit - q.dailyUsed));
-          }
-        } catch (e) { console.error('[Quota] load error', e); }
-      }
+      // Load plan and usage from the server
+      const status = currentUser ? await quotaService.getStatus() : null;
+      setQuotaStatus(status);
+      setIsPro(status?.isPro === true);
+      if (status) setQuotaRemaining(status.remaining);
       setIsAuthLoading(false);
     });
     return () => unsubscribe();
   }, []);
 
-  const handleOnboardingComplete = async (level: ProficiencyLevel) => {
+  // Save the placement result as soon as it's known. The latest test always wins,
+  // so retaking the test replaces the old level.
+  const saveLevel = async (level: ProficiencyLevel) => {
+    if (!level) return;
     const newProfile = { ...userProfile, level };
     setUserProfile(newProfile);
-    
-    if (user) {
-      await saveUserProfile(user.uid, newProfile);
-    } else {
-      localStorage.setItem('userProfile', JSON.stringify(newProfile));
-    }
+    try {
+      if (user) {
+        await saveUserProfile(user.uid, newProfile);
+      } else {
+        localStorage.setItem('userProfile', JSON.stringify(newProfile));
+      }
+    } catch (e) { console.error('[Profile] level save error', e); }
+  };
+
+  const handleOnboardingComplete = async (level: ProficiencyLevel) => {
+    await saveLevel(level);
     setAppState('scenarios');
   };
+
+  const startPlacementTest = () => setAppState('onboarding');
 
   const handleSessionComplete = async (sessionData?: any) => {
     // 1. Update stats
@@ -196,17 +188,25 @@ export default function App() {
       updatedProfile.sessionHistory = [record, ...updatedProfile.sessionHistory].slice(0, 30);
     }
 
-    // 2. Check for Level Up (only if not already C1)
-    if (sessionData && userProfile.level !== 'C1') {
+    // Count the session now, in parallel with the level check below. A session uses one of
+    // today's sessions only once it's finished with at least one answer.
+    const answered = (sessionData?.messages || []).some((m: any) => m.role === 'user' && String(m.text || '').trim());
+    const completion = (user && sessionData?.sessionId && answered)
+      ? completeAISession(sessionData.sessionId).catch(e => { console.error('[Quota] complete error', e); })
+      : Promise.resolve();
+
+    // 2. Check for Level Up (only from a real level below the top, C2)
+    const nextLevel = userProfile.level ? NEXT_LEVEL[userProfile.level] : null;
+    if (sessionData?.sessionId && answered && nextLevel) {
       try {
         const prompt = `
           Analyze this English practice session. 
           Current Level: ${userProfile.level}
           
-          Transcript:
-          ${sessionData.messages.map((m: any) => `${m.role}: ${m.text}`).join('\n')}
+          Learner's answers:
+          ${sessionData.messages.filter((m: any) => m.role === 'user').map((m: any, i: number) => `${i + 1}. ${m.text}`).join('\n')}
           
-          Criteria for Level Up to ${userProfile.level === 'B1' ? 'B2' : 'C1'}:
+          Criteria for Level Up to ${nextLevel}:
           1. Use of precise vocabulary (not just basic words).
           2. Use of complex connectors (However, Consequently, etc.).
           3. Ability to elaborate with reasons and examples.
@@ -219,14 +219,13 @@ export default function App() {
         `;
 
         const response = await callAI({
-          model: "gemini-flash-latest",
+          sessionId: sessionData.sessionId,
           contents: prompt,
           config: { responseMimeType: "application/json" }
         });
 
-        const result = JSON.parse(response.text || "{}");
+        const result = parseAIJson(response.text);
         if (result.shouldPromote) {
-          const nextLevel: ProficiencyLevel = userProfile.level === 'B1' ? 'B2' : 'C1';
           setShowLevelUp({ from: userProfile.level, to: nextLevel });
           updatedProfile.level = nextLevel;
         }
@@ -235,22 +234,22 @@ export default function App() {
       }
     }
 
-    // Consume quota after session
+    await completion;
     if (user) {
-      try {
-        await quotaService.consumeQuota(user.uid, 'conversation');
-        const q = await quotaService.getUserQuota(user.uid);
-        if (q) setQuotaRemaining(Math.max(0, q.dailyLimit - q.dailyUsed));
-      } catch (e) { console.error('[Quota] consume error', e); }
+      const status = await quotaService.getStatus();
+      if (status) {
+        setQuotaStatus(status);
+        setQuotaRemaining(status.remaining);
+      }
     }
 
     setUserProfile(updatedProfile);
     
     if (user) {
-      await saveUserProfile(user.uid, updatedProfile);
-      if (sessionData) {
-        await saveSession(user.uid, sessionData);
-      }
+      await Promise.all([
+        saveUserProfile(user.uid, updatedProfile),
+        sessionData ? saveSession(user.uid, sessionData) : Promise.resolve(),
+      ]).catch(e => console.error('[Profile] save error', e));
     } else {
       localStorage.setItem('userProfile', JSON.stringify(updatedProfile));
     }
@@ -300,6 +299,12 @@ export default function App() {
   const handleLogout = async () => {
     try {
       await logout();
+      // Don't carry the previous account's level, plan or usage into the signed-out app
+      localStorage.removeItem('userProfile');
+      setUserProfile({ level: null, sessionsCompleted: 0, averageLatency: 0, fillerWordFrequency: 0, sessionHistory: [] });
+      setIsPro(false);
+      setQuotaStatus(null);
+      setConversationResult(null);
       setAppState('onboarding');
     } catch (error) {
       console.error("Logout failed", error);
@@ -320,8 +325,8 @@ export default function App() {
       {user && (
         <nav className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 px-6 py-3 flex justify-around items-center z-50 md:top-0 md:bottom-auto md:flex-col md:gap-6 md:pt-8 md:w-20 md:h-screen md:border-r md:border-t-0 md:justify-start">
           <NavIcon 
-            active={appState === 'scenarios'} 
-            onClick={() => setAppState('scenarios')} 
+            active={appState === 'scenarios' || (appState === 'onboarding' && !userProfile.level)} 
+            onClick={() => setAppState(userProfile.level ? 'scenarios' : 'onboarding')} 
             icon={<BookOpen size={24} />} 
             label="Practice" 
           />
@@ -386,6 +391,9 @@ export default function App() {
             <Onboarding 
               key="onboarding" 
               onComplete={handleOnboardingComplete} 
+              onLevelDetected={saveLevel}
+              onCancel={user && userProfile.level ? () => setAppState('scenarios') : undefined}
+              currentLevel={user ? userProfile.level : null}
               onLogin={handleLogin} 
               user={user} 
               error={authError}
@@ -397,35 +405,35 @@ export default function App() {
               userLevel={userProfile.level}
               userId={user?.uid ?? null}
               quotaRemaining={quotaRemaining}
+              isPro={isPro}
+              onRetakeTest={startPlacementTest}
               onSelect={async (id) => {
-                if (user) {
-                  const check = await quotaService.canStartSession(user.uid);
-                  if (!check.allowed) {
-                    setShowQuotaModal(true);
-                    return;
-                  }
+                if (!user) { await handleLogin(); return; }
+                if (!isPro) { setShowProModal(true); return; }
+                const check = await quotaService.canStartSession();
+                if (!check.allowed) {
+                  setShowQuotaModal(true);
+                  return;
                 }
                 setSelectedScenario(id);
                 setConversationSessionKey(k => k + 1);
                 setAppState('conversation');
               }}
               onDailyPractice={async () => {
-                if (user) {
-                  const check = await quotaService.canStartSession(user.uid);
-                  if (!check.allowed) {
-                    setShowQuotaModal(true);
-                    return;
-                  }
+                if (!user) { await handleLogin(); return; }
+                const check = await quotaService.canStartSession();
+                if (!check.allowed) {
+                  setShowQuotaModal(true);
+                  return;
                 }
                 setAppState('daily-practice');
               }}
               onDailyVocab={async () => {
-                if (user) {
-                  const check = await quotaService.canStartSession(user.uid);
-                  if (!check.allowed) {
-                    setShowQuotaModal(true);
-                    return;
-                  }
+                if (!user) { await handleLogin(); return; }
+                const check = await quotaService.canStartSession();
+                if (!check.allowed) {
+                  setShowQuotaModal(true);
+                  return;
                 }
                 setAppState('daily-vocab');
               }}
@@ -440,10 +448,11 @@ export default function App() {
               scenarioId={selectedScenario}
               userId={user?.uid ?? null}
               onBack={() => setAppState('scenarios')}
-              onComplete={async (data) => {
+              onComplete={(data) => {
+                // Show results right away; counting, level check and saving finish in the background
                 setConversationResult(data);
-                await handleSessionComplete(data);
                 setAppState('conversation-result');
+                void handleSessionComplete(data);
               }}
             />
           )}
@@ -486,6 +495,7 @@ export default function App() {
               onLogout={handleLogout}
               user={user}
               onAdminDashboard={() => setAppState('admin')}
+              onTakePlacement={startPlacementTest}
             />
           )}
           {appState === 'admin' && (
@@ -510,15 +520,54 @@ export default function App() {
           <div style={{ background:'#fff', borderRadius:24, padding:'32px 28px', maxWidth:360, width:'100%', textAlign:'center' }}
             onClick={e => e.stopPropagation()}>
             <div style={{ fontSize:40, marginBottom:12 }}>⏰</div>
-            <h3 style={{ fontSize:20, fontWeight:700, color:'#0f172a', marginBottom:10 }}>Daily limit reached</h3>
-            <p style={{ fontSize:14, color:'#64748b', lineHeight:1.6, marginBottom:20 }}>
-              You've used all 5 sessions today.<br />Come back tomorrow for a fresh set.
-            </p>
-            <div style={{ background:'#f8fafc', border:'1px solid #e2e8f0', borderRadius:12, padding:'12px 16px', marginBottom:20, fontSize:13, color:'#475569' }}>
-              🔄 Resets at <strong>midnight UTC</strong>
-            </div>
+            {quotaStatus?.period === 'day' ? (
+              <>
+                <h3 style={{ fontSize:20, fontWeight:700, color:'#0f172a', marginBottom:10 }}>Daily limit reached</h3>
+                <p style={{ fontSize:14, color:'#64748b', lineHeight:1.6, marginBottom:20 }}>
+                  You've used all of today's practice sessions.<br />Come back tomorrow for a fresh set.
+                </p>
+                <div style={{ background:'#f8fafc', border:'1px solid #e2e8f0', borderRadius:12, padding:'12px 16px', marginBottom:20, fontSize:13, color:'#475569' }}>
+                  🔄 Resets at <strong>midnight UTC</strong>
+                </div>
+              </>
+            ) : (
+              <>
+                <h3 style={{ fontSize:20, fontWeight:700, color:'#0f172a', marginBottom:10 }}>Weekly free sessions used</h3>
+                <p style={{ fontSize:14, color:'#64748b', lineHeight:1.6, marginBottom:20 }}>
+                  The free plan includes {quotaStatus?.limit ?? 3} practice sessions per week.<br />
+                  SpeakFlow Pro (coming soon) gives you daily sessions and Real-life Scenarios.
+                </p>
+                <div style={{ background:'#f8fafc', border:'1px solid #e2e8f0', borderRadius:12, padding:'12px 16px', marginBottom:20, fontSize:13, color:'#475569' }}>
+                  🔄 Resets <strong>Monday 00:00 UTC</strong>
+                  {quotaStatus?.resetsAt && <> ({new Date(quotaStatus.resetsAt).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })} your time)</>}
+                </div>
+              </>
+            )}
             <button
               onClick={() => setShowQuotaModal(false)}
+              style={{ width:'100%', padding:14, background:'#0f172a', color:'#fff', border:'none', borderRadius:12, fontSize:14, fontWeight:600, cursor:'pointer' }}>
+              Got it
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showProModal && (
+        <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.45)', display:'flex', alignItems:'center', justifyContent:'center', zIndex:1000, padding:24 }}
+          onClick={() => setShowProModal(false)}>
+          <div style={{ background:'#fff', borderRadius:24, padding:'32px 28px', maxWidth:380, width:'100%', textAlign:'center' }}
+            onClick={e => e.stopPropagation()}>
+            <div style={{ fontSize:40, marginBottom:12 }}>⭐</div>
+            <h3 style={{ fontSize:20, fontWeight:700, color:'#0f172a', marginBottom:10 }}>Real-life Scenarios are Pro</h3>
+            <p style={{ fontSize:14, color:'#64748b', lineHeight:1.6, marginBottom:20 }}>
+              Role-play a work meeting, job interview, social chat or travel situation with instant feedback on every answer.
+              SpeakFlow Pro subscriptions are coming soon.
+            </p>
+            <div style={{ background:'#f8fafc', border:'1px solid #e2e8f0', borderRadius:12, padding:'12px 16px', marginBottom:20, fontSize:13, color:'#475569' }}>
+              Impromptu Speech and Word Builder stay free every day.
+            </div>
+            <button
+              onClick={() => setShowProModal(false)}
               style={{ width:'100%', padding:14, background:'#0f172a', color:'#fff', border:'none', borderRadius:12, fontSize:14, fontWeight:600, cursor:'pointer' }}>
               Got it
             </button>
@@ -557,7 +606,8 @@ IELTS Speaking Assessment Criteria:
 4. Pronunciation: Clarity of speech and use of phonological features.
 `;
 
-function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: ProficiencyLevel) => void, onLogin: () => void, user: User | null, error?: string | null, key?: string }) {
+function Onboarding({ onComplete, onLevelDetected, onCancel, currentLevel, onLogin, user, error }: { onComplete: (level: ProficiencyLevel) => void, onLevelDetected?: (level: ProficiencyLevel) => void, onCancel?: () => void, currentLevel?: ProficiencyLevel, onLogin: () => void, user: User | null, error?: string | null, key?: string }) {
+  const aiRef = useRef(new AISession('placement'));
   const [step, setStep] = useState<'welcome' | 'testing' | 'result'>('welcome');
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
   const [responses, setResponses] = useState<string[]>([]);
@@ -565,6 +615,17 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
   const [isProcessing, setIsProcessing] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [detectedLevel, setDetectedLevel] = useState<ProficiencyLevel>(null);
+  const [levelReason, setLevelReason] = useState<string | null>(null);
+  const savedResultRef = useRef(false);
+  const [placementError, setPlacementError] = useState<string | null>(null);
+
+  // Save the result the moment the test finishes, even if the user leaves this screen
+  useEffect(() => {
+    if (step === 'result' && detectedLevel && !savedResultRef.current) {
+      savedResultRef.current = true;
+      onLevelDetected?.(detectedLevel);
+    }
+  }, [step, detectedLevel]);
   const recognitionRef = useRef<any>(null);
 
   useEffect(() => {
@@ -644,30 +705,48 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
           Responses:
           ${newResponses.map((r, i) => `Q${i+1}: ${r}`).join('\n')}
           
-          Map the IELTS performance to CEFR levels:
-          - B1: Roughly IELTS 4.0 - 5.0
-          - B2: Roughly IELTS 5.5 - 6.5
+          First estimate an IELTS Speaking band (0-9, in 0.5 steps) from the four criteria,
+          then map it to a CEFR level:
+          - A2: IELTS 3.0 - 3.5 (short, simple sentences; frequent basic errors; limited vocabulary)
+          - B1: IELTS 4.0 - 5.0 (can talk about familiar topics; noticeable errors; limited range)
+          - B2: IELTS 5.5 - 6.5 (extended answers; good range with some errors; generally clear)
+          - C1: IELTS 7.0 - 8.0 (flexible, precise and idiomatic; complex grammar with only occasional slips)
+          - C2: IELTS 8.5 - 9.0 (near-native; sophisticated, nuanced language with virtually no errors)
+          Judge only what the responses show. Do not default to the middle; use the full range.
           
           Return ONLY a JSON object:
           {
-            "level": "B1" | "B2",
-            "reason": "Short explanation based on IELTS criteria."
+            "ielts": number,
+            "level": "A2" | "B1" | "B2" | "C1" | "C2",
+            "reason": "One or two sentences on what placed them at this level, based on the IELTS criteria."
           }
         `;
 
-        const response = await callAI({
+        const response = await aiRef.current.generate({
           model,
           contents: prompt,
           config: { responseMimeType: "application/json" }
         });
 
-        const result = JSON.parse(response.text || "{}");
-        setDetectedLevel(result.level);
+        const result = parseAIJson(response.text);
+        // Only accept a level the app supports; anything else falls back to B1
+        const level = String(result?.level || '').toUpperCase().trim();
+        setDetectedLevel((LEVELS as readonly string[]).includes(level) ? level as ProficiencyLevel : 'B1');
+        setLevelReason(typeof result?.reason === 'string' ? result.reason : null);
         setStep('result');
-      } catch (error) {
+      } catch (error: any) {
         console.error("Placement Error:", error);
-        setDetectedLevel('B1');
-        setStep('result');
+        if (currentLevel || error?.code) {
+          // A retake (or a refused request, e.g. the daily test limit) must not overwrite the level
+          setPlacementError(error?.message || "We couldn't score your answers. Your level wasn't changed — please try again.");
+          setStep('welcome');
+          setCurrentQuestionIndex(0);
+          setResponses([]);
+          setUserInput("");
+        } else {
+          setDetectedLevel('B1');
+          setStep('result');
+        }
       } finally {
         setIsProcessing(false);
       }
@@ -688,24 +767,36 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
               <Mic size={36} />
             </div>
             <h1 className="text-4xl font-display font-black tracking-tight mb-4 text-slate-900">IELTS Speaking Check</h1>
-            <p className="text-slate-500 text-lg mb-12 leading-relaxed">Let's find your starting point. Answer 3 quick questions to get your IELTS-based level.</p>
+            <p className="text-slate-500 text-lg mb-12 leading-relaxed">
+              {currentLevel
+                ? <>Your current level is <strong className="text-slate-900">{currentLevel}</strong>. Retake the 3 questions to update it — your newest result replaces the old one.</>
+                : "Let's find your starting point. Answer 3 quick questions to get your IELTS-based level."}
+            </p>
             
             <div className="flex flex-col gap-4 max-w-xs mx-auto">
               <button 
-                onClick={() => setStep('testing')}
+                onClick={() => { setPlacementError(null); if (user) setStep('testing'); else onLogin(); }}
                 className="w-full bg-brand-600 text-white px-10 py-4 rounded-2xl font-bold shadow-xl shadow-brand-100 hover:bg-brand-700 hover:scale-105 transition-all flex items-center justify-center gap-2"
               >
-                Start Assessment <ChevronRight size={20} />
+                {user ? (currentLevel ? 'Retake Assessment' : 'Start Assessment') : 'Sign in to Start'} <ChevronRight size={20} />
               </button>
 
-              {!user && (
-                <button 
-                  onClick={onLogin}
-                  className="w-full bg-white text-slate-900 border-2 border-slate-100 px-10 py-4 rounded-2xl font-bold hover:border-brand-100 hover:bg-brand-50/30 transition-all flex items-center justify-center gap-2"
+              {placementError && (
+                <div className="p-4 bg-amber-50 border border-amber-100 rounded-2xl flex items-start gap-3 text-left">
+                  <AlertCircle size={16} className="text-amber-600 mt-0.5 shrink-0" />
+                  <p className="text-sm text-amber-800">{placementError}</p>
+                </div>
+              )}
+
+              {onCancel && (
+                <button
+                  onClick={onCancel}
+                  className="w-full text-slate-500 hover:text-slate-900 px-10 py-3 rounded-2xl font-bold transition-colors"
                 >
-                  Sign in with Google
+                  Keep my current level
                 </button>
               )}
+
 
               {error && (
                 <div className="mt-4 p-4 bg-red-50 border border-red-100 rounded-2xl flex items-start gap-3 text-left">
@@ -775,7 +866,12 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
             </div>
             <h1 className="text-4xl font-display font-black tracking-tight mb-4 text-slate-900">Assessment Complete!</h1>
             <p className="text-slate-500 text-lg mb-2">Your current IELTS-based level is:</p>
-            <div className="text-7xl font-display font-black text-brand-600 mb-8">{detectedLevel}</div>
+            <div className="text-7xl font-display font-black text-brand-600 mb-6">{detectedLevel}</div>
+            {levelReason && (
+              <p className="text-slate-600 text-sm mb-6 max-w-md mx-auto leading-relaxed bg-slate-50 border border-slate-100 rounded-2xl px-5 py-4">
+                {levelReason}
+              </p>
+            )}
             <p className="text-slate-500 mb-12 max-w-md mx-auto leading-relaxed">
               Great job! We've tailored your practice sessions to match your <strong>{detectedLevel}</strong> proficiency level.
             </p>
@@ -792,7 +888,7 @@ function Onboarding({ onComplete, onLogin, user, error }: { onComplete: (level: 
   );
 }
 
-function ScenarioSelection({ userLevel, userId, quotaRemaining, onSelect, onDailyPractice, onDailyVocab, onReset, onSettings }: { userLevel: ProficiencyLevel, userId: string | null, quotaRemaining: number, onSelect: (id: string) => void, onDailyPractice: () => void, onDailyVocab: () => void, onReset: () => void, onSettings: () => void, key?: string }) {
+function ScenarioSelection({ userLevel, userId, quotaRemaining, isPro, onSelect, onDailyPractice, onDailyVocab, onReset, onSettings, onRetakeTest }: { userLevel: ProficiencyLevel, userId: string | null, quotaRemaining: number, isPro: boolean, onRetakeTest?: () => void, onSelect: (id: string) => void, onDailyPractice: () => void, onDailyVocab: () => void, onReset: () => void, onSettings: () => void, key?: string }) {
   const scenarios = [
     { id: 'meeting', title: 'Work Meeting', icon: <MessageSquare />, description: 'Discuss project updates with your team.', level: 'B2' },
     { id: 'interview', title: 'Job Interview', icon: <Award />, description: 'Practice answering common interview questions.', level: 'B2' },
@@ -814,6 +910,14 @@ function ScenarioSelection({ userLevel, userId, quotaRemaining, onSelect, onDail
         <div>
           <div className="flex items-center gap-2 text-brand-600 font-black text-[10px] uppercase tracking-[0.2em] mb-3">
             <TrendingUp size={14} /> Level {userLevel}
+            {onRetakeTest && (
+              <button
+                onClick={onRetakeTest}
+                className="ml-2 text-slate-400 hover:text-brand-600 underline underline-offset-2 normal-case tracking-normal font-bold transition-colors"
+              >
+                Retake level test
+              </button>
+            )}
           </div>
           <h1 className="text-5xl font-display font-black tracking-tighter text-slate-900">Practice Hub</h1>
           <p className="text-slate-500 mt-2 text-lg">Master real-life English situations.</p>
@@ -866,7 +970,12 @@ function ScenarioSelection({ userLevel, userId, quotaRemaining, onSelect, onDail
       </div>
 
       <div className="space-y-6">
-        <h3 className="text-[10px] text-slate-400 uppercase font-black tracking-[0.3em] pl-2">Real-life Scenarios</h3>
+        <h3 className="text-[10px] text-slate-400 uppercase font-black tracking-[0.3em] pl-2 flex items-center gap-2">
+          Real-life Scenarios
+          <span className="flex items-center gap-1 text-[10px] font-black bg-amber-100 text-amber-700 px-2 py-0.5 rounded tracking-widest">
+            <Star size={10} /> PRO
+          </span>
+        </h3>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {scenarios.map((s) => (
             <motion.button 
@@ -881,7 +990,10 @@ function ScenarioSelection({ userLevel, userId, quotaRemaining, onSelect, onDail
               <div className="flex-1 min-w-0">
                 <div className="flex items-center justify-between mb-1">
                   <h4 className="font-display font-bold text-slate-900 group-hover:text-brand-600 transition-colors">{s.title}</h4>
-                  <span className="text-[10px] font-black bg-slate-100 text-slate-500 px-2 py-0.5 rounded uppercase tracking-tighter">{s.level}</span>
+                  <span className="flex items-center gap-1">
+                    {!isPro && <Lock size={12} className="text-amber-500" aria-label="Pro feature" />}
+                    <span className="text-[10px] font-black bg-slate-100 text-slate-500 px-2 py-0.5 rounded uppercase tracking-tighter">{s.level}</span>
+                  </span>
                 </div>
                 <p className="text-slate-500 text-xs line-clamp-1">{s.description}</p>
               </div>
@@ -895,6 +1007,7 @@ function ScenarioSelection({ userLevel, userId, quotaRemaining, onSelect, onDail
 }
 
 function Conversation({ userLevel, scenarioId, userId, onBack, onComplete }: { userLevel: ProficiencyLevel, scenarioId: string | null, userId: string | null, onBack: () => void, onComplete: (data?: any) => void, key?: string }) {
+  const aiRef = useRef(new AISession('scenario'));
   const [messages, setMessages] = useState<{ role: 'ai' | 'user', text: string, feedback?: any }[]>([]);
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -917,7 +1030,7 @@ function Conversation({ userLevel, scenarioId, userId, onBack, onComplete }: { u
       }, 1000);
     } else if (timeLeft === 0 && !isFinished) {
       setIsFinished(true);
-      onComplete({ scenario: scenarioId, topic: subTopic, messages });
+      onComplete({ scenario: scenarioId, topic: subTopic, messages, sessionId: aiRef.current.id });
     }
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
@@ -941,7 +1054,7 @@ function Conversation({ userLevel, scenarioId, userId, onBack, onComplete }: { u
         
         JSON Format: {"subTopic": "", "openingLine": "", "context": ""}`;
 
-        const response = await callAI({
+        const response = await aiRef.current.generate({
           model: "gemini-flash-latest",
           contents: prompt,
           config: { 
@@ -1071,7 +1184,7 @@ function Conversation({ userLevel, scenarioId, userId, onBack, onComplete }: { u
         }
       `;
 
-      const response = await callAI({
+      const response = await aiRef.current.generate({
         model: "gemini-flash-latest",
         contents: prompt,
         config: { 
@@ -1104,7 +1217,7 @@ function Conversation({ userLevel, scenarioId, userId, onBack, onComplete }: { u
         setMessages(prev => [...prev, { role: 'user', text, feedback: { score: 'N/A', improved: text, explanation: '' } }]);
         setUserInput("");
         setIsFinished(true);
-        onComplete({ scenario: scenarioId, topic: subTopic, messages: [...messages, { role: 'user', text }], quotaHit: true });
+        onComplete({ scenario: scenarioId, topic: subTopic, messages: [...messages, { role: 'user', text }], quotaHit: true, sessionId: aiRef.current.id });
         return;
       }
 
@@ -1129,7 +1242,7 @@ function Conversation({ userLevel, scenarioId, userId, onBack, onComplete }: { u
 
   const handleFinish = () => {
     setIsFinished(true);
-    onComplete({ scenario: scenarioId, topic: subTopic, messages });
+    onComplete({ scenario: scenarioId, topic: subTopic, messages, sessionId: aiRef.current.id });
   };
 
   const formatTime = (seconds: number) => {
@@ -1179,14 +1292,11 @@ function Conversation({ userLevel, scenarioId, userId, onBack, onComplete }: { u
           </button>
           <button
             onClick={async () => {
-              if (userId) {
-                try { await quotaService.consumeQuota(userId, 'conversation'); } catch {}
-              }
               setRefreshKey(prev => prev + 1);
             }}
             disabled={isProcessing || messages.length > 1}
             className="p-2 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-xl transition-all disabled:opacity-0"
-            title="Regenerate Topic (uses 1 session)"
+            title="Regenerate topic"
           >
             <RefreshCw size={20} className={isProcessing ? 'animate-spin' : ''} />
           </button>
@@ -1235,16 +1345,13 @@ function Conversation({ userLevel, scenarioId, userId, onBack, onComplete }: { u
                     </div>
                     <button
                       onClick={async () => {
-                        if (userId) {
-                          try { await quotaService.consumeQuota(userId, 'conversation'); } catch {}
-                        }
                         setRefreshKey(prev => prev + 1);
                       }}
                       disabled={isProcessing}
                       className="flex items-center gap-2 text-[10px] font-bold text-slate-400 hover:text-brand-600 transition-colors uppercase tracking-widest disabled:opacity-50"
-                      title="Uses 1 session"
+                      title="Get a different topic"
                     >
-                      <RefreshCw size={12} className={isProcessing ? 'animate-spin' : ''} /> New Topic (1 session)
+                      <RefreshCw size={12} className={isProcessing ? 'animate-spin' : ''} /> New Topic
                     </button>
                   </div>
                   
@@ -1422,6 +1529,7 @@ function Conversation({ userLevel, scenarioId, userId, onBack, onComplete }: { u
 }
 
 function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: ProficiencyLevel, onBack: () => void, onComplete: (data?: any) => void, key?: string }) {
+  const aiRef = useRef(new AISession('impromptu'));
   const [step, setStep] = useState<'setup' | 'practice' | 'feedback'>('setup');
   const [topic, setTopic] = useState("");
   const [tips, setTips] = useState<string[]>([]);
@@ -1457,7 +1565,7 @@ function DailyPractice({ userLevel, onBack, onComplete }: { userLevel: Proficien
     setRefreshKey(prev => prev + 1);
     try {
       const prompt = `Generate a random impromptu speech topic and 3 extremely short, clean, actionable tips (max 10 words each). Return ONLY JSON: {"topic": "...", "tips": ["...","...","..."]}`;
-      const response = await callAI({
+      const response = await aiRef.current.generate({
         model: "gemini-flash-latest",
         contents: prompt,
         config: { responseMimeType: "application/json" }
@@ -1578,7 +1686,7 @@ Return ONLY this JSON:
   "improved_version": "..."
 }`;
 
-      const response = await callAI({
+      const response = await aiRef.current.generate({
         model: "gemini-flash-latest",
         contents: prompt,
         config: { responseMimeType: "application/json" }
@@ -1604,7 +1712,8 @@ Return ONLY this JSON:
         onComplete({
           sessionType: 'impromptu',
           topic,
-          messages: [{ role: 'user', text: speech, feedback: { score: String(result.overall_score) } }]
+          messages: [{ role: 'user', text: speech, feedback: { score: String(result.overall_score) } }],
+          sessionId: aiRef.current.id,
         });
       }
     } catch (error: any) {
@@ -1991,7 +2100,7 @@ Return ONLY this JSON:
     </div>
   );
 }
-function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboard }: { profile: UserProfile, onBack: () => void, onReset: () => void, onLogout: () => void, user: User | null, onAdminDashboard?: () => void, key?: string }) {
+function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboard, onTakePlacement }: { profile: UserProfile, onBack: () => void, onReset: () => void, onLogout: () => void, user: User | null, onAdminDashboard?: () => void, onTakePlacement?: () => void, key?: string }) {
   const [showConfirmReset, setShowConfirmReset] = useState(false);
   const [diagStatus, setDiagStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
   const [diagMessage, setDiagMessage] = useState("");
@@ -2003,7 +2112,7 @@ function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboa
     setDiagDetails(null);
 
     try {
-      const response = await fetch('/api/diagnostics');
+      const response = await authedFetch('/api/diagnostics');
       const data = await response.json();
 
       if (data.status === 'success') {
@@ -2086,7 +2195,23 @@ function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboa
           <div className="space-y-4">
             <div className="flex justify-between items-center py-3 border-b border-slate-50">
               <span className="text-slate-500 text-sm font-medium">Current Level</span>
-              <span className="font-black text-brand-600 uppercase tracking-widest text-xs bg-brand-50 px-3 py-1 rounded-full">{profile.level || 'Not Set'}</span>
+              {profile.level ? (
+                <span className="flex items-center gap-3">
+                  {onTakePlacement && (
+                    <button onClick={onTakePlacement} className="text-xs font-bold text-slate-400 hover:text-brand-600 underline underline-offset-2 transition-colors">
+                      Retake test
+                    </button>
+                  )}
+                  <span className="font-black text-brand-600 uppercase tracking-widest text-xs bg-brand-50 px-3 py-1 rounded-full">{profile.level}</span>
+                </span>
+              ) : (
+                <button
+                  onClick={onTakePlacement}
+                  className="font-black text-white uppercase tracking-widest text-xs bg-brand-600 hover:bg-brand-700 px-3 py-1 rounded-full transition-colors"
+                >
+                  Take placement test
+                </button>
+              )}
             </div>
             <div className="flex justify-between items-center py-3 border-b border-slate-50">
               <span className="text-slate-500 text-sm font-medium">Sessions Completed</span>
@@ -2187,6 +2312,7 @@ function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboa
 }
 
 function DailyVocab({ userLevel, onBack, onComplete }: { userLevel: ProficiencyLevel, onBack: () => void, onComplete: (data?: any) => void, key?: string }) {
+  const aiRef = useRef(new AISession('vocab'));
   const [step, setStep] = useState<'setup' | 'practice' | 'feedback'>('setup');
   const [vocab, setVocab] = useState<{ word: string, meaning: string, example: string }[]>([]);
   const [challenge, setChallenge] = useState("");
@@ -2229,7 +2355,7 @@ function DailyVocab({ userLevel, onBack, onComplete }: { userLevel: ProficiencyL
         "challenge": "A short prompt like 'Describe your favorite travel memory using these words.'"
       }`;
 
-      const response = await callAI({
+      const response = await aiRef.current.generate({
         model: "gemini-flash-latest",
         contents: prompt,
         config: { responseMimeType: "application/json" }
@@ -2336,7 +2462,7 @@ function DailyVocab({ userLevel, onBack, onComplete }: { userLevel: ProficiencyL
     setTimerActive(false);
     setIsProcessing(true);
     setStep('feedback');
-    onComplete({ messages: [{ role: 'user', text: userInput }] });
+    onComplete({ messages: [{ role: 'user', text: userInput }], sessionId: aiRef.current.id });
 
     try {
       const prompt = `Analyze these sentences using the target vocabulary.
@@ -2355,7 +2481,7 @@ function DailyVocab({ userLevel, onBack, onComplete }: { userLevel: ProficiencyL
         "natural_alternative": "..."
       }`;
 
-      const response = await callAI({
+      const response = await aiRef.current.generate({
         model: "gemini-flash-latest",
         contents: prompt,
         config: { responseMimeType: "application/json" }

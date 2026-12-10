@@ -1,39 +1,21 @@
 // src/services/quotaService.ts
-import {
-  doc,
-  getDoc,
-  updateDoc,
-  setDoc,
-  increment,
-  collection,
-  getDocs,
-} from 'firebase/firestore';
+// Read-only view of plan and usage, asked of the server (/api/me). Only the server
+// changes quotas; Firestore rules block client writes.
+import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
+import { authedFetch } from '../lib/aiClient';
 
 const STATS_DOC = doc(db, '_platform', 'stats');
 
-// ─── Types ────────────────────────────────────────────────────────────────────
+export type SessionType = 'scenario' | 'impromptu' | 'vocab' | 'placement';
 
-export type SessionType =
-  | 'conversation'
-  | 'impromptu'
-  | 'vocabulary'
-  | 'pre_recorded';
-
-export interface UserQuota {
-  userId: string;
-
-  // Daily quota (AI sessions)
-  dailyLimit: number;       // sessions allowed per day
-  dailyUsed: number;        // sessions consumed today
-  lastResetDate: string;    // YYYY-MM-DD (UTC)
-
-  // Lifetime stats
-  totalSessionsAllTime: number;
-
-  // Timestamps
-  lastSessionDate: string;  // ISO string
-  createdAt: string;
+export interface QuotaStatus {
+  isPro: boolean;
+  period: 'day' | 'week';   // free plan counts per week, Pro per day
+  limit: number;
+  used: number;
+  remaining: number;
+  resetsAt: string;         // ISO time the period resets
 }
 
 export interface PlatformStats {
@@ -45,161 +27,45 @@ export interface PlatformStats {
 export interface QuotaCheckResult {
   allowed: boolean;
   reason?: string;
-  remainingToday: number;
+  remaining: number;
 }
-
-// ─── Constants ────────────────────────────────────────────────────────────────
-
-const DAILY_LIMIT = 5;
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-
-function todayUTC(): string {
-  return new Date().toISOString().split('T')[0];
-}
-
-// ─── Service ──────────────────────────────────────────────────────────────────
 
 class QuotaService {
-  // ── Read ──────────────────────────────────────────────────────────────────
-
-  async getUserQuota(userId: string): Promise<UserQuota | null> {
+  /** Plan and usage for the current period, or null if the server can't be reached. */
+  async getStatus(): Promise<QuotaStatus | null> {
     try {
-      const snap = await getDoc(doc(db, 'quotas', userId));
-      if (!snap.exists()) return null;
-
-      const quota = snap.data() as UserQuota;
-
-      // Reset daily count if it's a new day
-      if (quota.lastResetDate !== todayUTC()) {
-        await this._resetDaily(userId);
-        quota.dailyUsed = 0;
-        quota.lastResetDate = todayUTC();
-      }
-
-      return quota;
-    } catch (err) {
-      console.error('[QuotaService] getUserQuota:', err);
-      throw err;
+      const response = await authedFetch('/api/me');
+      return response.ok ? await response.json() : null;
+    } catch {
+      return null;
     }
   }
 
-  // ── Check ─────────────────────────────────────────────────────────────────
+  async isPro(): Promise<boolean> {
+    return (await this.getStatus())?.isPro === true;
+  }
 
-  async canStartSession(userId: string): Promise<QuotaCheckResult> {
-    let quota = await this.getUserQuota(userId);
-
-    // First-time user — create their quota automatically
-    if (!quota) {
-      quota = await this._createQuota(userId);
-    }
-
-    const remaining = quota.dailyLimit - quota.dailyUsed;
-
-    if (remaining <= 0) {
+  /** UI pre-check only; the server makes the real decision when a session opens. */
+  async canStartSession(): Promise<QuotaCheckResult> {
+    const status = await this.getStatus();
+    if (!status) return { allowed: true, remaining: 0 }; // let the server decide
+    if (status.remaining <= 0) {
       return {
         allowed: false,
-        reason: `You've used all ${quota.dailyLimit} sessions today. Come back tomorrow!`,
-        remainingToday: 0,
+        reason: status.period === 'week' ? 'Weekly limit reached' : 'Daily limit reached',
+        remaining: 0,
       };
     }
-
-    return { allowed: true, remainingToday: remaining };
-  }
-
-  // ── Consume ───────────────────────────────────────────────────────────────
-
-  /**
-   * Call this AFTER a session completes successfully.
-   * pre_recorded sessions don't count against the daily quota.
-   */
-  async consumeQuota(
-    userId: string,
-    sessionType: SessionType
-  ): Promise<void> {
-    const quota = await this.getUserQuota(userId);
-    if (!quota) throw new Error('[QuotaService] Quota record not found');
-
-    const isPreRecorded = sessionType === 'pre_recorded';
-    const quotaDelta = isPreRecorded ? 0 : 1;
-
-    await updateDoc(doc(db, 'quotas', userId), {
-      dailyUsed: quota.dailyUsed + quotaDelta,
-      totalSessionsAllTime: quota.totalSessionsAllTime + 1,
-      lastSessionDate: new Date().toISOString(),
-    });
-    // Update platform stats
-    if (!isPreRecorded) {
-      await setDoc(STATS_DOC, {
-        totalSessionsAllTime: increment(1),
-        [`sessionsByDay.${todayUTC()}`]: increment(1),
-      }, { merge: true }).catch(() => {});
-    }
+    return { allowed: true, remaining: status.remaining };
   }
 
   async getPlatformStats(): Promise<PlatformStats | null> {
     try {
       const snap = await getDoc(STATS_DOC);
-      if (snap.exists()) return snap.data() as PlatformStats;
-      // Doc doesn't exist yet — seed it from quota docs
-      return await this.seedPlatformStats();
+      return snap.exists() ? (snap.data() as PlatformStats) : null;
     } catch {
       return null;
     }
-  }
-
-  async seedPlatformStats(): Promise<PlatformStats | null> {
-    try {
-      const allQuotas = await getDocs(collection(db, 'quotas'));
-      let totalUsers = 0, totalSessionsAllTime = 0;
-      const sessionsByDay: Record<string, number> = {};
-
-      allQuotas.forEach(d => {
-        const q = d.data() as UserQuota;
-        totalUsers++;
-        totalSessionsAllTime += q.totalSessionsAllTime ?? 0;
-        // Attribute all-time sessions to last session date as best approximation
-        if (q.lastSessionDate) {
-          const day = q.lastSessionDate.split('T')[0];
-          sessionsByDay[day] = (sessionsByDay[day] ?? 0) + (q.dailyUsed ?? 0);
-        }
-      });
-
-      const stats: PlatformStats = { totalUsers, totalSessionsAllTime, sessionsByDay };
-      await setDoc(STATS_DOC, stats, { merge: true });
-      return stats;
-    } catch {
-      return null;
-    }
-  }
-
-  // ── Private ───────────────────────────────────────────────────────────────
-
-  private async _createQuota(userId: string): Promise<UserQuota> {
-    const now = new Date().toISOString();
-    const quota: UserQuota = {
-      userId,
-      dailyLimit: DAILY_LIMIT,
-      dailyUsed: 0,
-      lastResetDate: todayUTC(),
-      totalSessionsAllTime: 0,
-      lastSessionDate: now,
-      createdAt: now,
-    };
-    await setDoc(doc(db, 'quotas', userId), quota);
-    // Track new user in platform stats
-    await setDoc(STATS_DOC, {
-      totalUsers: increment(1),
-      totalSessionsAllTime: increment(0),
-    }, { merge: true }).catch(() => {});
-    return quota;
-  }
-
-  private async _resetDaily(userId: string): Promise<void> {
-    await updateDoc(doc(db, 'quotas', userId), {
-      dailyUsed: 0,
-      lastResetDate: todayUTC(),
-    });
   }
 }
 

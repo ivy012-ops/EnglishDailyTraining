@@ -5,9 +5,8 @@ interface Props {
 }
 
 const IELTS_BANDS = [
-  { band: '9.0', cefr: '', label: 'Expert', color: '#6d28d9', bg: '#f5f3ff' },
-  { band: '8.0–8.5', cefr: 'C2', label: 'Very Good', color: '#7c3aed', bg: '#f5f3ff' },
-  { band: '7.0–7.5', cefr: 'C1', label: 'Good', color: '#2563eb', bg: '#eff6ff' },
+  { band: '8.5–9.0', cefr: 'C2', label: 'Expert', color: '#7c3aed', bg: '#f5f3ff' },
+  { band: '7.0–8.0', cefr: 'C1', label: 'Very Good', color: '#2563eb', bg: '#eff6ff' },
   { band: '5.5–6.5', cefr: 'B2', label: 'Competent', color: '#0891b2', bg: '#ecfeff' },
   { band: '4.0–5.0', cefr: 'B1', label: 'Modest', color: '#059669', bg: '#f0fdf4' },
   { band: '3.0–3.5', cefr: 'A2', label: 'Limited', color: '#d97706', bg: '#fffbeb' },
@@ -62,6 +61,20 @@ const CRITERIA = [
 
 const LEVELS = [
   {
+    level: 'A2',
+    color: '#d97706',
+    bg: '#fffbeb',
+    border: '#fcd34d',
+    title: 'Elementary',
+    scenarios: ['Impromptu Speech', 'Word Builder', 'Travel / Service (Pro)'],
+    expect: 'Can talk about everyday topics in short, simple sentences. Basic errors are common.',
+    levelUpCriteria: [
+      'Answer in full sentences instead of single words',
+      'Use past and future tenses correctly',
+      'Link ideas with "because", "but" and "so"',
+    ],
+  },
+  {
     level: 'B1',
     color: '#059669',
     bg: '#f0fdf4',
@@ -97,6 +110,20 @@ const LEVELS = [
     title: 'Advanced',
     scenarios: ['All scenarios — highest difficulty'],
     expect: 'Expresses complex ideas fluently and precisely. Uses sophisticated vocabulary and structures.',
+    levelUpCriteria: [
+      'Use idiomatic, natural phrasing with almost no errors',
+      'Shift tone and register smoothly for the situation',
+      'Argue nuanced points persuasively and concisely',
+    ],
+  },
+  {
+    level: 'C2',
+    color: '#be185d',
+    bg: '#fdf2f8',
+    border: '#f9a8d4',
+    title: 'Proficient',
+    scenarios: ['All scenarios — highest difficulty'],
+    expect: 'Near-native command. Precise, nuanced and effortless in any context.',
     levelUpCriteria: ['Top tier — you have reached the highest level!'],
   },
 ];
@@ -133,7 +160,7 @@ export function ScoringGuide({ onBack }: Props) {
           ))}
         </div>
         <p style={{ fontSize: 12, color: '#94a3b8', marginTop: 10 }}>
-          SpeakFlow currently tracks <strong>B1 → B2 → C1</strong> levels and promotes you automatically as you improve.
+          SpeakFlow places you from <strong>A2 to C2</strong> with the level test and promotes you automatically as you improve. You can retake the level test any time.
         </p>
       </section>
 
@@ -194,11 +221,12 @@ export function ScoringGuide({ onBack }: Props) {
         <h2 style={{ fontSize: 16, fontWeight: 700, color: '#0f172a', marginBottom: 14 }}>Session Rules</h2>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {[
-            { icon: '✅', text: '1 session is deducted when you complete a full session (reach the end)' },
-            { icon: '🔁', text: 'Regenerating a scenario topic also uses 1 session' },
-            { icon: '✅', text: 'Counts for: AI Conversation, Impromptu Speech, and Word Builder' },
+            { icon: '✅', text: '1 session is used when you finish a practice with at least one answer' },
+            { icon: '🔁', text: 'Regenerating a topic is free' },
             { icon: '🚫', text: 'Going back early before finishing = no deduction' },
-            { icon: '🔄', text: 'Daily quota resets at midnight UTC (5 sessions / day)' },
+            { icon: '🆓', text: 'Free plan: Impromptu Speech and Word Builder, 3 sessions per week (resets Monday 00:00 UTC)' },
+            { icon: '⭐', text: 'Pro: adds Real-life Scenarios, 30 sessions per day (resets at midnight UTC)' },
+            { icon: '🎯', text: 'The level test is free and can be taken up to 3 times a day' },
           ].map(row => (
             <div key={row.text} style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
               <span style={{ fontSize: 16, lineHeight: 1.4 }}>{row.icon}</span>

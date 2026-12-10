@@ -50,7 +50,36 @@ Context-aware vocabulary sessions tailored to your proficiency level. Learn word
 Start with a quick level assessment. The app tracks your progress and adjusts difficulty across B1, B2, and C1 levels.
 
 ### Usage Quota + Progress Bar
-Each user gets 5 AI sessions per day with a visual quota bar that resets daily at midnight UTC.
+Free users get **3 practice sessions per week** (Impromptu Speech, Word Builder), resetting Monday 00:00 UTC. **Pro** adds Real-life Scenarios and 30 sessions per day. A session counts only when it's finished.
+
+---
+
+## How AI access is protected
+
+Every AI call goes through the server, which:
+
+1. **Checks the Firebase sign-in** (`Authorization: Bearer <ID token>`) — no token, no AI.
+2. **Opens a session** (`POST /api/session/start`) — checks Pro status for Real-life Scenarios and that the period's limit (free: per week, Pro: per day) isn't used up. Opening is free (up to 3× the limit in openings per period).
+3. **Serves calls only inside that session** (`POST /api/ai/generate`) — the session must belong to the user, be under 1 hour old and under its call cap. The server picks the Gemini model and clamps output length.
+4. **Counts the session when it's finished** (`POST /api/session/complete`) — once per session, and only if the user gave at least one answer. Leaving early or regenerating a topic costs nothing.
+
+Quotas, Pro status and platform stats can only be written by the server (see `firestore.rules`).
+
+### Server setup (Vercel → Settings → Environment Variables)
+
+| Variable | Required | What it is |
+|---|---|---|
+| `GEMINI_API_KEY` | yes | Gemini API key |
+| `FIREBASE_SERVICE_ACCOUNT` | yes | Service-account JSON from Firebase console → Project settings → Service accounts → Generate new private key (raw JSON or base64) |
+| `FREE_WEEKLY_SESSIONS` | no | Free sessions per week (default 3) |
+| `PRO_DAILY_SESSIONS` | no | Pro fair-use cap per day (default 30) |
+| `ADMIN_EMAILS` | no | Who can run `/api/diagnostics` |
+
+Then deploy the rules: `firebase deploy --only firestore:rules`.
+
+### Granting Pro by hand (until store billing is live)
+
+In Firestore, create `entitlements/{user uid}` with `pro: true` (boolean). Optional `expiresAt` (timestamp) ends it automatically. The user's uid is in Firebase console → Authentication.
 
 ---
 
