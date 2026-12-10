@@ -8,6 +8,8 @@ const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const googleProvider = new GoogleAuthProvider();
+// Always show Google's account chooser, so users can switch accounts after signing out
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Auth Helpers
 export const signInWithGoogle = async () => {
