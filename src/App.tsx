@@ -30,6 +30,7 @@ import { onAuthStateChanged, User } from 'firebase/auth';
 import { QuotaBar } from './components/QuotaBar';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ScoringGuide } from './components/ScoringGuide';
+import { AboutBanner } from './components/AboutBanner';
 import { quotaService, QuotaStatus } from './services/quotaService';
 import { AISession, callAI, completeAISession, onAILimit, authedFetch, LimitCode } from './lib/aiClient';
 
@@ -766,11 +767,11 @@ function Onboarding({ onComplete, onLevelDetected, onCancel, currentLevel, onLog
             <div className="w-20 h-20 bg-brand-50 text-brand-600 rounded-[2rem] flex items-center justify-center mx-auto mb-8 shadow-sm">
               <Mic size={36} />
             </div>
-            <h1 className="text-4xl font-display font-black tracking-tight mb-4 text-slate-900">IELTS Speaking Check</h1>
+            <h1 className="text-4xl font-display font-black tracking-tight mb-4 text-slate-900">Find Your Speaking Level</h1>
             <p className="text-slate-500 text-lg mb-12 leading-relaxed">
               {currentLevel
                 ? <>Your current level is <strong className="text-slate-900">{currentLevel}</strong>. Retake the 3 questions to update it — your newest result replaces the old one.</>
-                : "Let's find your starting point. Answer 3 quick questions to get your IELTS-based level."}
+                : "Let's find your starting point. Answer 3 quick spoken questions to see where your English is today, from A2 to C2."}
             </p>
             
             <div className="flex flex-col gap-4 max-w-xs mx-auto">
@@ -1011,6 +1012,8 @@ function ScenarioSelection({ userLevel, userId, quotaRemaining, isPro, onSelect,
           ))}
         </div>
       </div>
+
+      <AboutBanner className="mt-12" />
     </motion.div>
   );
 }

@@ -1,3 +1,4 @@
+import { AboutBanner } from './AboutBanner';
 import React from 'react';
 
 interface Props {
@@ -235,6 +236,8 @@ export function ScoringGuide({ onBack }: Props) {
           ))}
         </div>
       </section>
+
+      <AboutBanner />
     </div>
   );
 }
