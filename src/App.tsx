@@ -788,6 +788,15 @@ function Onboarding({ onComplete, onLevelDetected, onCancel, currentLevel, onLog
                 </div>
               )}
 
+              {!user && (
+                <a
+                  href="/about"
+                  className="text-sm font-bold text-slate-400 hover:text-brand-600 underline underline-offset-2 transition-colors"
+                >
+                  New here? Learn about SpeakFlow
+                </a>
+              )}
+
               {onCancel && (
                 <button
                   onClick={onCancel}
@@ -2219,6 +2228,19 @@ function SettingsView({ profile, onBack, onReset, onLogout, user, onAdminDashboa
             </div>
           </div>
         </div>
+
+        <a
+          href="/about"
+          className="block p-8 bg-white border border-slate-100 rounded-[2.5rem] shadow-sm hover:border-brand-200 transition-all"
+        >
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-lg font-display font-bold text-slate-900">About SpeakFlow</h3>
+              <p className="text-slate-500 text-sm mt-1">Features, plans and the story behind the app.</p>
+            </div>
+            <ChevronRight size={20} className="text-slate-400" />
+          </div>
+        </a>
 
         {isAdmin && <div className="p-8 bg-white border border-slate-100 rounded-[2.5rem] shadow-sm">
           <div className="flex items-center justify-between mb-6">
